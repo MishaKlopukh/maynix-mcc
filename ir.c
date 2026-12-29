@@ -237,6 +237,44 @@ static ir_op_t binop_to_ir(node_kind_t k, int is_unsigned) {
     }
 }
 
+static int lower_expr(lower_t *l, node_t *n);
+
+static int is_bool_expr(node_t *n) {
+    if (!n) return 0;
+    return n->kind == ND_EQ || n->kind == ND_NE || n->kind == ND_LT ||
+           n->kind == ND_LE || n->kind == ND_GT || n->kind == ND_GE ||
+           n->kind == ND_NOT || n->kind == ND_LAND || n->kind == ND_LOR;
+}
+
+static void lower_cond(lower_t *l, node_t *n, ir_bb_t *true_bb, ir_bb_t *false_bb) {
+    if (!n) {
+        emit_ir(l, IR_JMP, -1, -1, -1)->bb1 = false_bb;
+        return;
+    }
+    if (n->kind == ND_LAND) {
+        ir_bb_t *mid_bb = new_bb(l);
+        lower_cond(l, n->lhs, mid_bb, false_bb);
+        l->cur_bb = mid_bb;
+        lower_cond(l, n->rhs, true_bb, false_bb);
+        return;
+    }
+    if (n->kind == ND_LOR) {
+        ir_bb_t *mid_bb = new_bb(l);
+        lower_cond(l, n->lhs, true_bb, mid_bb);
+        l->cur_bb = mid_bb;
+        lower_cond(l, n->rhs, true_bb, false_bb);
+        return;
+    }
+    if (n->kind == ND_NOT) {
+        lower_cond(l, n->lhs, false_bb, true_bb);
+        return;
+    }
+    int c = lower_expr(l, n);
+    ir_inst_t *br = emit_ir(l, IR_BR, -1, c, -1);
+    br->bb1 = true_bb;
+    br->bb2 = false_bb;
+}
+
 static int lower_expr(lower_t *l, node_t *n) {
     if (!n) return -1;
     switch (n->kind) {
@@ -264,7 +302,8 @@ static int lower_expr(lower_t *l, node_t *n) {
             }
             int addr = lower_addr(l, n);
             int d = new_vreg(l);
-            emit_ir(l, IR_LOAD, d, addr, -1);
+            ir_inst_t *ld = emit_ir(l, IR_LOAD, d, addr, -1);
+            if ((n->ty && n->ty->is_volatile) || (n->sym && n->sym->ty && n->sym->ty->is_volatile)) ld->is_volatile = 1;
             return d;
         }
 
@@ -275,7 +314,8 @@ static int lower_expr(lower_t *l, node_t *n) {
             int addr = lower_expr(l, n->lhs);
             if (n->ty && (ty_is_aggregate(n->ty) || n->ty->kind == TY_FUNC)) return addr;
             int d = new_vreg(l);
-            emit_ir(l, IR_LOAD, d, addr, -1);
+            ir_inst_t *ld = emit_ir(l, IR_LOAD, d, addr, -1);
+            if (n->ty && n->ty->is_volatile) ld->is_volatile = 1;
             return d;
         }
 
@@ -283,7 +323,8 @@ static int lower_expr(lower_t *l, node_t *n) {
             int addr = lower_addr(l, n);
             if (n->ty && ty_is_aggregate(n->ty)) return addr;
             int d = new_vreg(l);
-            emit_ir(l, IR_LOAD, d, addr, -1);
+            ir_inst_t *ld = emit_ir(l, IR_LOAD, d, addr, -1);
+            if (n->ty && n->ty->is_volatile) ld->is_volatile = 1;
             return d;
         }
 
@@ -312,7 +353,11 @@ static int lower_expr(lower_t *l, node_t *n) {
                 return rhs;
             }
             int addr = lower_addr(l, n->lhs);
-            emit_ir(l, IR_STORE, -1, addr, rhs);
+            ir_inst_t *st = emit_ir(l, IR_STORE, -1, addr, rhs);
+            if ((n->lhs->ty && n->lhs->ty->is_volatile) ||
+                (n->lhs->sym && n->lhs->sym->ty && n->lhs->sym->ty->is_volatile)) {
+                st->is_volatile = 1;
+            }
             return rhs;
         }
 
@@ -443,15 +488,16 @@ static int lower_expr(lower_t *l, node_t *n) {
             ir_bb_t *false_bb = new_bb(l);
             ir_bb_t *join_bb = new_bb(l);
             int res = new_vreg(l);
-            int c1 = lower_expr(l, n->lhs);
-            ir_inst_t *br1 = emit_ir(l, IR_BR, -1, c1, -1);
-            br1->bb1 = rhs_bb;
-            br1->bb2 = false_bb;
+            lower_cond(l, n->lhs, rhs_bb, false_bb);
 
             l->cur_bb = rhs_bb;
             int c2 = lower_expr(l, n->rhs);
-            int z = emit_imm(l, 0);
-            emit_ir(l, IR_CMP_NE, res, c2, z);
+            if (is_bool_expr(n->rhs)) {
+                emit_ir(l, IR_MOV, res, c2, -1);
+            } else {
+                int z = emit_imm(l, 0);
+                emit_ir(l, IR_CMP_NE, res, c2, z);
+            }
             emit_ir(l, IR_JMP, -1, -1, -1)->bb1 = join_bb;
 
             l->cur_bb = false_bb;
@@ -467,10 +513,7 @@ static int lower_expr(lower_t *l, node_t *n) {
             ir_bb_t *true_bb = new_bb(l);
             ir_bb_t *join_bb = new_bb(l);
             int res = new_vreg(l);
-            int c1 = lower_expr(l, n->lhs);
-            ir_inst_t *br1 = emit_ir(l, IR_BR, -1, c1, -1);
-            br1->bb1 = true_bb;
-            br1->bb2 = rhs_bb;
+            lower_cond(l, n->lhs, true_bb, rhs_bb);
 
             l->cur_bb = true_bb;
             emit_ir(l, IR_IMM, res, -1, -1)->imm = 1;
@@ -478,8 +521,12 @@ static int lower_expr(lower_t *l, node_t *n) {
 
             l->cur_bb = rhs_bb;
             int c2 = lower_expr(l, n->rhs);
-            int z = emit_imm(l, 0);
-            emit_ir(l, IR_CMP_NE, res, c2, z);
+            if (is_bool_expr(n->rhs)) {
+                emit_ir(l, IR_MOV, res, c2, -1);
+            } else {
+                int z = emit_imm(l, 0);
+                emit_ir(l, IR_CMP_NE, res, c2, z);
+            }
             emit_ir(l, IR_JMP, -1, -1, -1)->bb1 = join_bb;
 
             l->cur_bb = join_bb;
@@ -491,10 +538,7 @@ static int lower_expr(lower_t *l, node_t *n) {
             ir_bb_t *f_bb = new_bb(l);
             ir_bb_t *j_bb = new_bb(l);
             int res = new_vreg(l);
-            int c = lower_expr(l, n->cond);
-            ir_inst_t *br = emit_ir(l, IR_BR, -1, c, -1);
-            br->bb1 = t_bb;
-            br->bb2 = f_bb;
+            lower_cond(l, n->cond, t_bb, f_bb);
 
             l->cur_bb = t_bb;
             int tv = lower_expr(l, n->then_b);
@@ -596,13 +640,10 @@ static void lower_stmt(lower_t *l, node_t *n) {
         }
 
         case ND_IF: {
-            int c = lower_expr(l, n->cond);
             ir_bb_t *t_bb = new_bb(l);
             ir_bb_t *f_bb = n->else_b ? new_bb(l) : NULL;
             ir_bb_t *j_bb = new_bb(l);
-            ir_inst_t *br = emit_ir(l, IR_BR, -1, c, -1);
-            br->bb1 = t_bb;
-            br->bb2 = f_bb ? f_bb : j_bb;
+            lower_cond(l, n->cond, t_bb, f_bb ? f_bb : j_bb);
 
             l->cur_bb = t_bb;
             lower_stmt(l, n->then_b);
@@ -627,10 +668,7 @@ static void lower_stmt(lower_t *l, node_t *n) {
 
             emit_ir(l, IR_JMP, -1, -1, -1)->bb1 = cond_bb;
             l->cur_bb = cond_bb;
-            int c = lower_expr(l, n->cond);
-            ir_inst_t *br = emit_ir(l, IR_BR, -1, c, -1);
-            br->bb1 = body_bb;
-            br->bb2 = exit_bb;
+            lower_cond(l, n->cond, body_bb, exit_bb);
 
             l->cur_bb = body_bb;
             lower_stmt(l, n->body);
@@ -656,10 +694,7 @@ static void lower_stmt(lower_t *l, node_t *n) {
             if (!bb_terminated(l->cur_bb)) emit_ir(l, IR_JMP, -1, -1, -1)->bb1 = cond_bb;
 
             l->cur_bb = cond_bb;
-            int c = lower_expr(l, n->cond);
-            ir_inst_t *br = emit_ir(l, IR_BR, -1, c, -1);
-            br->bb1 = body_bb;
-            br->bb2 = exit_bb;
+            lower_cond(l, n->cond, body_bb, exit_bb);
 
             l->break_bb = old_brk;
             l->continue_bb = old_cont;
@@ -680,10 +715,7 @@ static void lower_stmt(lower_t *l, node_t *n) {
             emit_ir(l, IR_JMP, -1, -1, -1)->bb1 = cond_bb;
             l->cur_bb = cond_bb;
             if (n->cond) {
-                int c = lower_expr(l, n->cond);
-                ir_inst_t *br = emit_ir(l, IR_BR, -1, c, -1);
-                br->bb1 = body_bb;
-                br->bb2 = exit_bb;
+                lower_cond(l, n->cond, body_bb, exit_bb);
             } else {
                 emit_ir(l, IR_JMP, -1, -1, -1)->bb1 = body_bb;
             }
@@ -811,6 +843,7 @@ ir_prog_t *ir_lower_program(mcc_arena_t *arena, prog_t *prog) {
         ir_func_t *ifn = arena_alloc(arena, sizeof(ir_func_t));
         ifn->name = fn->name;
         ifn->is_static = fn->is_static;
+        ifn->is_inline = fn->is_inline;
         ifn->is_variadic = fn->ty ? fn->ty->is_variadic : 0;
 
         /* Pre-pass: mark address-taken locals */
@@ -835,7 +868,7 @@ ir_prog_t *ir_lower_program(mcc_arena_t *arena, prog_t *prog) {
         /* Allocate pinned locals at fixed FP-relative offsets (-1, -2, ...) */
         int pinned = 0;
         for (sym_t *s = fn->locals; s; s = s->next) {
-            if (s->is_addr_taken || ty_is_aggregate(s->ty)) {
+            if (s->is_addr_taken || ty_is_aggregate(s->ty) || (s->ty && s->ty->is_volatile)) {
                 int sz = (s->ty && s->ty->size > 0) ? s->ty->size : 1;
                 pinned += sz;
                 s->is_pinned = 1;

@@ -55,6 +55,7 @@ struct type {
     type_t *ret_ty;
     sym_t *params;
     int is_variadic;
+    int has_proto;
 };
 
 typedef enum {
@@ -78,6 +79,11 @@ struct sym {
     int is_pinned;         /* 1 if stored at fixed fp_offset instead of vreg */
     mcc_word_t enum_val;
     int id;                /* unique local id within function */
+    const char *file;
+    int line;
+    int col;
+    int is_used;
+    int is_written;
     sym_t *next;
 };
 
@@ -127,6 +133,9 @@ struct node {
     type_t *ty;
     const char *file;
     int line;
+    int col;
+    int is_paren;
+    int is_decl_init;
 
     node_t *lhs;
     node_t *rhs;
@@ -174,6 +183,10 @@ typedef struct func {
     node_t *body;
     int is_static;
     int is_inline;
+    int has_asm;
+    const char *file;
+    int line;
+    int col;
     struct func *next;
 } func_t;
 

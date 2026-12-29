@@ -64,6 +64,60 @@ test: $(TARGET)
 	$(EMU32) -c 0:$(TEST_DIR)/suite32.bin | tee $(TEST_DIR)/suite32.log
 	@grep -q "ALL PASS" $(TEST_DIR)/suite32.log
 
+test-diag: $(TARGET)
+	@mkdir -p $(TEST_DIR)/diag
+	@set -e; \
+	./$(TARGET) -m64 -O2 -Wall -Werror -c -o $(TEST_DIR)/diag/suite_w.mo tests/suite.c; \
+	echo "  [diag] suite.c -Wall -Werror OK"; \
+	printf 'int f(int a, int b) { int unused = 1; int u; return a + u; }\n' > $(TEST_DIR)/diag/w1.c; \
+	./$(TARGET) -m64 -Wall -Wextra -c -o $(TEST_DIR)/diag/w1.mo $(TEST_DIR)/diag/w1.c 2> $(TEST_DIR)/diag/w1.err; \
+	grep -q '\[-Wunused-variable\]' $(TEST_DIR)/diag/w1.err; \
+	grep -q '\[-Wunused-parameter\]' $(TEST_DIR)/diag/w1.err; \
+	grep -q '\[-Wuninitialized\]' $(TEST_DIR)/diag/w1.err; \
+	grep -q '\^' $(TEST_DIR)/diag/w1.err; \
+	echo "  [diag] -Wall -Wextra + caret OK"; \
+	! ./$(TARGET) -m64 -Wall -Werror -c -o $(TEST_DIR)/diag/w1e.mo $(TEST_DIR)/diag/w1.c 2> $(TEST_DIR)/diag/w1e.err; \
+	grep -q '\[-Werror=unused-variable\]' $(TEST_DIR)/diag/w1e.err; \
+	echo "  [diag] -Werror OK"; \
+	! ./$(TARGET) -m64 -Werror=unused-variable -c -o $(TEST_DIR)/diag/w1s.mo $(TEST_DIR)/diag/w1.c 2> $(TEST_DIR)/diag/w1s.err; \
+	grep -q '\[-Werror=unused-variable\]' $(TEST_DIR)/diag/w1s.err; \
+	echo "  [diag] -Werror=<flag> OK"; \
+	./$(TARGET) -m64 -Wall -Wno-unused-variable -Wno-uninitialized -Werror -c -o $(TEST_DIR)/diag/w1n.mo $(TEST_DIR)/diag/w1.c 2> $(TEST_DIR)/diag/w1n.err; \
+	test ! -s $(TEST_DIR)/diag/w1n.err; \
+	echo "  [diag] -Wno-<flag> OK"; \
+	./$(TARGET) -m64 -Wall -Wextra -w -Werror -c -o $(TEST_DIR)/diag/w1q.mo $(TEST_DIR)/diag/w1.c 2> $(TEST_DIR)/diag/w1q.err; \
+	test ! -s $(TEST_DIR)/diag/w1q.err; \
+	echo "  [diag] -w inhibit OK"; \
+	printf 'int g(int x) { int y = 1; { int x = 2; int y = 3; return x + y; } return x + y; }\n' > $(TEST_DIR)/diag/sh.c; \
+	./$(TARGET) -m64 -Wshadow -c -o $(TEST_DIR)/diag/sh.mo $(TEST_DIR)/diag/sh.c 2> $(TEST_DIR)/diag/sh.err; \
+	grep -q '\[-Wshadow\]' $(TEST_DIR)/diag/sh.err; \
+	grep -q ': note:' $(TEST_DIR)/diag/sh.err; \
+	echo "  [diag] -Wshadow + note OK"; \
+	printf 'int m(void) { return foo_undef + bar_undef; }\n' > $(TEST_DIR)/diag/me.c; \
+	! ./$(TARGET) -m64 -c -o $(TEST_DIR)/diag/me.mo $(TEST_DIR)/diag/me.c 2> $(TEST_DIR)/diag/me.err; \
+	grep -q "foo_undef" $(TEST_DIR)/diag/me.err; \
+	grep -q "bar_undef" $(TEST_DIR)/diag/me.err; \
+	grep -q "2 errors generated." $(TEST_DIR)/diag/me.err; \
+	echo "  [diag] multi-error accumulation OK"; \
+	printf '#warning hello_warn\nint z(void) { return 0; }\n' > $(TEST_DIR)/diag/cp.c; \
+	./$(TARGET) -m64 -c -o $(TEST_DIR)/diag/cp.mo $(TEST_DIR)/diag/cp.c 2> $(TEST_DIR)/diag/cp.err; \
+	grep -q '\[-Wcpp\]' $(TEST_DIR)/diag/cp.err; \
+	echo "  [diag] #warning OK"; \
+	printf 'int inc_ok(void) { return 1; }\n' > $(TEST_DIR)/diag/inc.h; \
+	printf '#include "inc.h"\nint h(void) { return bad_sym; }\n' > $(TEST_DIR)/diag/inc.c; \
+	! ./$(TARGET) -m64 -c -o $(TEST_DIR)/diag/inc.mo $(TEST_DIR)/diag/inc.c 2> $(TEST_DIR)/diag/inc.err; \
+	grep -q 'inc.c:2:' $(TEST_DIR)/diag/inc.err; \
+	echo "  [diag] #include line accuracy OK"; \
+	printf 'int k(int a, unsigned b) { if (a = 1) return a < b; return 1 / 0 + (a << 99); a = 2; }\n' > $(TEST_DIR)/diag/misc.c; \
+	./$(TARGET) -m64 -Wall -Wextra -c -o $(TEST_DIR)/diag/misc.mo $(TEST_DIR)/diag/misc.c 2> $(TEST_DIR)/diag/misc.err; \
+	grep -q '\[-Wparentheses\]' $(TEST_DIR)/diag/misc.err; \
+	grep -q '\[-Wsign-compare\]' $(TEST_DIR)/diag/misc.err; \
+	grep -q '\[-Wdiv-by-zero\]' $(TEST_DIR)/diag/misc.err; \
+	grep -q '\[-Wshift-count-overflow\]' $(TEST_DIR)/diag/misc.err; \
+	grep -q '\[-Wunreachable-code\]' $(TEST_DIR)/diag/misc.err; \
+	echo "  [diag] misc -Wall/-Wextra checks OK"; \
+	echo "ALL DIAGNOSTIC TESTS PASSED!"
+
 clean:
 	rm -rf $(BUILD_DIR)
 
@@ -113,7 +167,7 @@ test-maynix64: $(BUILD_DIR)/maynix64_test.img
 	) | $(EMU64) -n 4 --max-cycles 10000000000 -s 16777216 -B $(BUILD_DIR)/test64_run.img -c 0:../build/stage1_64.bin | tee $(BUILD_DIR)/maynix64_test.log
 	@grep -q "ONCHIP MCC PASS" $(BUILD_DIR)/maynix64_test.log
 	@grep -q "MAYNIX halted" $(BUILD_DIR)/maynix64_test.log
-	@! grep -E 'exec:|command not found|\[fault\]|mcc error|maynix_ld: (cannot|undefined|duplicate|unknown|too many|linked output|out of memory|arch mismatch|expected|not a valid)|FAIL' $(BUILD_DIR)/maynix64_test.log
+	@! grep -E 'exec:|command not found|\[fault\]|mcc error|: error:|maynix_ld: (cannot|undefined|duplicate|unknown|too many|linked output|out of memory|arch mismatch|expected|not a valid)|FAIL' $(BUILD_DIR)/maynix64_test.log
 	@set -e; \
 	for m in $(ALL_MODS); do \
 		host_bytes=$$(wc -c < $(M64_DIR)/$$m.mo | tr -d ' '); \

@@ -26,10 +26,70 @@ static int is_folded_imm(ir_func_t *fn, int v) {
     return 0;
 }
 
+static int sa_is_emitted(ir_func_t *fn, ir_inst_t *in) {
+    if (in->op == IR_NOP) return 0;
+    if (in->op == IR_IMM && is_folded_imm(fn, in->dst)) return 0;
+    return 1;
+}
+
+static int sa_has_later(ir_func_t *fn, ir_bb_t *bb, ir_inst_t *in) {
+    for (ir_inst_t *p = in->next; p; p = p->next) {
+        if (sa_is_emitted(fn, p)) return 1;
+    }
+    for (ir_bb_t *b = bb->next; b; b = b->next) {
+        for (ir_inst_t *p = b->head; p; p = p->next) {
+            if (sa_is_emitted(fn, p)) return 1;
+        }
+    }
+    return 0;
+}
+
 void slot_alloc_func(mcc_arena_t *arena, ir_func_t *fn) {
     if (!fn) return;
+
+    /* Compute frame pointer usage and RP save requirement (shared with codegen).
+       In MAYN hardware, every write to REG_IP overwrites REG_RP with old_IP + len. */
+    int has_asm = 0;
+    int has_ip_write = 0;
+    for (ir_bb_t *bb = fn->bbs; bb; bb = bb->next) {
+        for (ir_inst_t *in = bb->head; in; in = in->next) {
+            if (in->op == IR_NOP) continue;
+            if (in->op == IR_ASM) { has_asm = 1; has_ip_write = 1; }
+            else if (in->op == IR_CALL || in->op == IR_DIV || in->op == IR_UDIV ||
+                     in->op == IR_MOD || in->op == IR_UMOD || in->op == IR_BR) {
+                has_ip_write = 1;
+            } else if (in->op == IR_JMP) {
+                int elided = 0;
+                if (mcc_target.opt_level >= 1 && in->bb1) {
+                    int any = 0;
+                    for (ir_inst_t *p = in->next; p; p = p->next) {
+                        if (sa_is_emitted(fn, p)) { any = 1; break; }
+                    }
+                    if (!any) {
+                        ir_bb_t *cur = bb->next;
+                        while (cur && cur != in->bb1) {
+                            for (ir_inst_t *p = cur->head; p; p = p->next) {
+                                if (sa_is_emitted(fn, p)) { any = 1; break; }
+                            }
+                            if (any) break;
+                            cur = cur->next;
+                        }
+                        if (cur == in->bb1 && !any) elided = 1;
+                    }
+                }
+                if (!elided) has_ip_write = 1;
+            } else if (in->op == IR_RET) {
+                int elided = (mcc_target.opt_level >= 1 && !sa_has_later(fn, bb, in));
+                if (!elided) has_ip_write = 1;
+            }
+        }
+    }
+    fn->use_fp = (mcc_target.opt_level == 0 || fn->is_variadic || has_asm) ? 1 : 0;
+    fn->save_rp = (fn->use_fp || has_ip_write) ? 1 : 0;
+
     int nv = fn->nvregs;
     fn->vreg_slot = arena_alloc(arena, (size_t)(nv + 1) * sizeof(int));
+    fn->vreg_reg = arena_alloc(arena, (size_t)(nv + 1) * sizeof(int));
     if (nv == 0) {
         fn->frame_size = fn->pinned_words;
         return;
@@ -197,14 +257,70 @@ void slot_alloc_func(mcc_arena_t *arena, ir_func_t *fn) {
         gap >>= 1;
     }
 
-    /* Greedy linear-scan slot coloring */
+    /* Greedy linear-scan register + slot coloring */
     int *slot_end = mcc_malloc((size_t)(nact + 1) * sizeof(int));
     int nslots = 0;
+
+    /* Track clobber positions for RP(1), RC(6), RB(5), RA(4) */
+    int npos = pos + 1;
+    unsigned char *clob = mcc_calloc((size_t)npos, 1);
+    int cpos = 0;
+    for (ir_bb_t *bb = fn->bbs; bb; bb = bb->next) {
+        for (ir_inst_t *in = bb->head; in; in = in->next) {
+            if (in->op == IR_NOP) continue;
+            cpos++;
+            if (cpos >= npos) break;
+            if (in->op == IR_CALL || in->op == IR_DIV || in->op == IR_UDIV ||
+                in->op == IR_MOD || in->op == IR_UMOD || in->op == IR_ASM ||
+                in->op == IR_BR) {
+                clob[cpos] |= 15; /* clobbers RP, RC, RB, RA */
+            } else if (in->op == IR_JMP) {
+                clob[cpos] |= 1;  /* clobbers RP */
+            } else if (in->op == IR_RET) {
+                clob[cpos] |= 9;  /* clobbers RP, RA */
+            } else if (in->op == IR_STORE) {
+                clob[cpos] |= 4;  /* clobbers RB */
+            } else if (in->op == IR_LOAD || in->op == IR_CMP_NE ||
+                       in->op == IR_CMP_LE || in->op == IR_CMP_ULE) {
+                clob[cpos] |= 8;  /* clobbers RA */
+            } else if (in->op == IR_ADD || in->op == IR_SUB) {
+                if (fn->vreg_is_imm && in->src2 >= 0 && in->src2 < nv &&
+                    fn->vreg_is_imm[in->src2]) {
+                    clob[cpos] |= 8;  /* immediate fast path clobbers RA */
+                }
+            }
+        }
+    }
+
+    int reg_id[4]   = { 6, 5, 1, 4 }; /* RC, RB, RP, RA */
+    int reg_mask[4] = { 2, 4, 1, 8 };
+    int reg_end[4]  = { -1, -1, -1, -1 };
 
     for (int i = 0; i < nact; i++) {
         int v = order[i];
         int s_start = iv_start[v];
         int s_end = iv_end[v];
+        int chosen_reg = 0;
+        if (mcc_target.opt_level >= 1) {
+            for (int r = 0; r < 4; r++) {
+                if (reg_id[r] == 1 && !fn->save_rp) continue;
+                if (reg_end[r] >= s_start) continue;
+                int ok = 1;
+                int hi = (s_end < npos) ? s_end : (npos - 1);
+                for (int p = s_start; p <= hi; p++) {
+                    if (clob[p] & reg_mask[r]) { ok = 0; break; }
+                }
+                if (ok) {
+                    chosen_reg = reg_id[r];
+                    reg_end[r] = s_end;
+                    break;
+                }
+            }
+        }
+        if (chosen_reg > 0) {
+            fn->vreg_reg[v] = chosen_reg;
+            continue;
+        }
         int chosen = -1;
         for (int s = 0; s < nslots; s++) {
             if (slot_end[s] < s_start) {
@@ -221,6 +337,8 @@ void slot_alloc_func(mcc_arena_t *arena, ir_func_t *fn) {
     }
 
     fn->frame_size = fn->pinned_words + nslots;
+
+    free(clob);
 
     free(bb_start);
     free(bb_end);

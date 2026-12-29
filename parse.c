@@ -171,7 +171,8 @@ static int consume(parser_t *p, tok_kind_t k) {
 
 static token_t *expect(parser_t *p, tok_kind_t k, const char *msg) {
     if (p->tok->kind != k) {
-        mcc_die(p->tok->file, p->tok->line, "expected %s before '%s'", msg, p->tok->text);
+        mcc_error_at(p->tok->file, p->tok->line, p->tok->col, "expected %s before '%s'", msg, p->tok->text);
+        mcc_diag_finish();
     }
     token_t *t = p->tok;
     p->tok = p->tok->next;
@@ -183,6 +184,7 @@ static node_t *new_node(parser_t *p, node_kind_t k, token_t *t) {
     n->kind = k;
     n->file = t ? t->file : p->tok->file;
     n->line = t ? t->line : p->tok->line;
+    n->col = t ? t->col : p->tok->col;
     return n;
 }
 
@@ -436,7 +438,12 @@ static type_t *parse_declspec(parser_t *p, int *is_static, int *is_extern, int *
         else ty = ty_int(u);
     }
     (void)is_const;
-    (void)is_vol;
+    if (is_vol) {
+        type_t *vty = arena_alloc(p->arena, sizeof(type_t));
+        *vty = *ty;
+        vty->is_volatile = 1;
+        return vty;
+    }
     return ty;
 }
 
@@ -446,7 +453,9 @@ static type_t *parse_type_suffix(parser_t *p, type_t *ty) {
         memset(&head, 0, sizeof(head));
         sym_t *cur = &head;
         int is_var = 0;
+        int has_proto = 0;
         if (!at(p, TOK_RPAREN)) {
+            has_proto = 1;
             if (at(p, TOK_VOID) && p->tok->next->kind == TOK_RPAREN) {
                 p->tok = p->tok->next;
             } else {
@@ -456,6 +465,7 @@ static type_t *parse_type_suffix(parser_t *p, type_t *ty) {
                         break;
                     }
                     type_t *pty = parse_declspec(p, NULL, NULL, NULL, NULL);
+                    token_t *ptok = p->tok;
                     const char *pname = NULL;
                     pty = parse_declarator(p, pty, &pname);
                     if (pty->kind == TY_ARRAY) pty = ty_ptr(p->arena, pty->base);
@@ -464,6 +474,9 @@ static type_t *parse_type_suffix(parser_t *p, type_t *ty) {
                     ps->name = pname;
                     ps->ty = pty;
                     ps->is_param = 1;
+                    ps->file = ptok->file;
+                    ps->line = ptok->line;
+                    ps->col = ptok->col;
                     cur = cur->next = ps;
                     if (!consume(p, TOK_COMMA)) break;
                 }
@@ -475,6 +488,7 @@ static type_t *parse_type_suffix(parser_t *p, type_t *ty) {
         fty->ret_ty = ty;
         fty->params = head.next;
         fty->is_variadic = is_var;
+        fty->has_proto = has_proto;
         fty->size = 1;
         fty->align = 1;
         return fty;
@@ -658,6 +672,7 @@ static node_t *parse_primary(parser_t *p) {
     if (consume(p, TOK_LPAREN)) {
         node_t *n = parse_expr(p);
         expect(p, TOK_RPAREN, "')'");
+        if (n) n->is_paren = 1;
         return n;
     }
     if (at(p, TOK_NUM)) {
@@ -681,7 +696,11 @@ static node_t *parse_primary(parser_t *p) {
         p->tok = p->tok->next;
         sym_t *s = find_sym(p, t->text);
         if (!s) {
-            mcc_die(t->file, t->line, "undeclared identifier '%s'", t->text);
+            mcc_error_at(t->file, t->line, t->col, "use of undeclared identifier '%s'", t->text);
+            node_t *err = new_node(p, ND_NUM, t);
+            err->ival = 0;
+            err->ty = ty_int(0);
+            return err;
         }
         if (s->kind == SYM_ENUM_CONST) {
             node_t *n = new_node(p, ND_NUM, t);
@@ -1011,6 +1030,7 @@ static node_t *parse_local_decl(parser_t *p, node_t **tail_out) {
     while (!consume(p, TOK_SEMI)) {
         if (!first) expect(p, TOK_COMMA, "','");
         first = 0;
+        token_t *dtok = p->tok;
         const char *name = NULL;
         type_t *ty = parse_declarator(p, base, &name);
         if (!name) continue;
@@ -1020,6 +1040,9 @@ static node_t *parse_local_decl(parser_t *p, node_t **tail_out) {
         s->ty = ty;
         s->is_static = is_st;
         s->is_extern = is_ex;
+        s->file = dtok->file;
+        s->line = dtok->line;
+        s->col = dtok->col;
 
         if (is_td) {
             s->kind = SYM_TYPEDEF;
@@ -1046,6 +1069,28 @@ static node_t *parse_local_decl(parser_t *p, node_t **tail_out) {
             }
             add_global_var(p, gv);
         } else {
+            /* Shadowing check against enclosing scopes within the same function */
+            if (p->cur_func && p->scope && p->scope->parent) {
+                sym_t *prev = NULL;
+                for (scope_t *sc = p->scope->parent; sc && sc->parent; sc = sc->parent) {
+                    for (scope_sym_t *ss = sc->syms; ss; ss = ss->next) {
+                        if (ss->sym->kind == SYM_VAR && ss->sym->name &&
+                            strcmp(ss->sym->name, name) == 0) {
+                            prev = ss->sym;
+                            break;
+                        }
+                    }
+                    if (prev) break;
+                }
+                if (prev) {
+                    mcc_warn_at(W_SHADOW, s->file, s->line, s->col,
+                                "declaration of '%s' shadows a previous local", name);
+                    if (prev->file && prev->line > 0) {
+                        mcc_note_at(prev->file, prev->line, prev->col,
+                                    "previous declaration of '%s' is here", name);
+                    }
+                }
+            }
             s->kind = SYM_VAR;
             s->id = p->next_sym_id++;
             push_sym(p, s);
@@ -1054,13 +1099,14 @@ static node_t *parse_local_decl(parser_t *p, node_t **tail_out) {
                 p->cur_func->locals = s;
             }
             if (consume(p, TOK_ASSIGN)) {
-                node_t *var = new_node(p, ND_VAR, p->tok);
+                node_t *var = new_node(p, ND_VAR, dtok);
                 var->sym = s;
                 var->ty = s->ty;
                 node_t *init = parse_initializer(p, s->ty);
                 var->ty = s->ty;
-                node_t *asgn = make_binop(p, ND_ASSIGN, p->tok, var, init);
-                node_t *st = new_node(p, ND_EXPR_STMT, p->tok);
+                node_t *asgn = make_binop(p, ND_ASSIGN, dtok, var, init);
+                asgn->is_decl_init = 1;
+                node_t *st = new_node(p, ND_EXPR_STMT, dtok);
                 st->lhs = asgn;
                 cur = cur->next = st;
             }
@@ -1204,6 +1250,7 @@ static node_t *parse_stmt(parser_t *p) {
         node_t *n = new_node(p, ND_ASM, t);
         n->sval = tmpl->text;
         n->slen = tmpl->len;
+        if (p->cur_func) p->cur_func->has_asm = 1;
         int depth = 1;
         while (!at(p, TOK_EOF) && depth > 0) {
             if (at(p, TOK_LPAREN)) depth++;
@@ -1261,6 +1308,7 @@ prog_t *parse_program(mcc_arena_t *arena, token_t *toks) {
         type_t *base = parse_declspec(&p, &is_st, &is_ex, &is_td, &is_in);
         if (consume(&p, TOK_SEMI)) continue;
 
+        token_t *decl_tok = p.tok;
         const char *name = NULL;
         type_t *ty = parse_declarator(&p, base, &name);
 
@@ -1309,6 +1357,9 @@ prog_t *parse_program(mcc_arena_t *arena, token_t *toks) {
             fn->params = ty->params;
             fn->is_static = is_st;
             fn->is_inline = is_in;
+            fn->file = decl_tok->file;
+            fn->line = decl_tok->line;
+            fn->col = decl_tok->col;
             p.cur_func = fn;
             p.next_sym_id = 0;
 
@@ -1340,6 +1391,9 @@ prog_t *parse_program(mcc_arena_t *arena, token_t *toks) {
                 gs->is_static = is_st;
                 gs->is_extern = is_ex;
                 gs->is_global = 1;
+                gs->file = decl_tok->file;
+                gs->line = decl_tok->line;
+                gs->col = decl_tok->col;
                 push_sym(&p, gs);
             } else {
                 if (ty->size > 0 || !gs->ty || gs->ty->size == 0) gs->ty = ty;

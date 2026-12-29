@@ -113,6 +113,44 @@ void   mcc_fmt(char *buf, int cap, const char *fmt, ...);
 /* -------------------------------------------------------------------------- */
 /* Diagnostics                                                                */
 /* -------------------------------------------------------------------------- */
+typedef enum {
+    W_NONE = 0,
+    W_UNUSED_VAR,
+    W_UNUSED_PARAM,
+    W_UNUSED_FUNC,
+    W_UNINITIALIZED,
+    W_RETURN_TYPE,
+    W_IMPLICIT_DECL,
+    W_INT_CONVERSION,
+    W_SIGN_COMPARE,
+    W_SHADOW,
+    W_UNREACHABLE,
+    W_SHIFT_COUNT,
+    W_DIV_ZERO,
+    W_PARENTHESES,
+    W_CPP,
+    W_COUNT
+} mcc_warn_kind_t;
+
+typedef struct {
+    int warn_enabled[W_COUNT];
+    int warn_error[W_COUNT];
+    int warnings_as_errors;
+    int inhibit_warnings;
+    int error_count;
+    int warning_count;
+    int max_errors;
+    const char *main_file;
+} mcc_diag_cfg_t;
+
+extern mcc_diag_cfg_t mcc_diag;
+
+void mcc_diag_init(void);
+int  mcc_diag_parse_flag(const char *arg);
+void mcc_error_at(const char *file, int line, int col, const char *fmt, ...);
+void mcc_warn_at(mcc_warn_kind_t kind, const char *file, int line, int col, const char *fmt, ...);
+void mcc_note_at(const char *file, int line, int col, const char *fmt, ...);
+void mcc_diag_finish(void);
 void mcc_die(const char *file, int line, const char *fmt, ...);
 void mcc_warn(const char *file, int line, const char *fmt, ...);
 

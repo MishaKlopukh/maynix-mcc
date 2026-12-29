@@ -91,7 +91,10 @@ typedef struct {
     char       *label;      /* for M_LABEL */
     int         is_global;  /* for M_LABEL: exported symbol in MOBJ */
     mcc_word_t  addr;       /* word address resolved by relax */
-    mcc_word_t  temp_fp_off;/* non-zero (FP - k) if single-use temp slot def */
+    int         temp_valid; /* 1 if single-use temp def eligible for forwarding */
+    int         temp_drs;
+    mcc_word_t  temp_dst;
+    int         is_volatile;/* 1 if volatile memory access */
 } m_inst_t;
 
 typedef struct {
@@ -222,8 +225,17 @@ static void emit_alu(cg_t *cg, int alu_op, int s1_srs, int s1_lit, mcc_word_t s1
     emit_move(cg, drs, dst, RS_NONE, 1, alu_op);
 }
 
+/* Helper to translate FP-relative offset to FP or SP offset */
+static mcc_word_t frame_off(int use_fp, int frame_size, int save_rp, mcc_word_t d) {
+    if (use_fp) return d;
+    if (d < 0) return (mcc_word_t)frame_size + d;
+    return (mcc_word_t)frame_size + (mcc_word_t)save_rp + (d - 2);
+}
+
 /* Helper to load a vreg source (handles folded immediates and read-only params!) */
-static void vreg_src(ir_func_t *fn, int v, int *srs_out, int *lit_out, mcc_word_t *val_out) {
+static void vreg_src(ir_func_t *fn, int v, int use_fp, int save_rp,
+                     int *srs_out, int *lit_out, mcc_word_t *val_out) {
+    int base_rs = use_fp ? RS_FP : RS_SP;
     if (fn->vreg_is_imm && v >= 0 && v < fn->nvregs && fn->vreg_is_imm[v]) {
         *srs_out = RS_NONE;
         *lit_out = 0;
@@ -231,32 +243,62 @@ static void vreg_src(ir_func_t *fn, int v, int *srs_out, int *lit_out, mcc_word_
         return;
     }
     if (fn->vreg_param_off && v >= 0 && v < fn->nvregs && fn->vreg_param_off[v] > 0) {
-        *srs_out = RS_FP;
+        *srs_out = base_rs;
         *lit_out = 1;
-        *val_out = fn->vreg_param_off[v];
+        *val_out = frame_off(use_fp, fn->frame_size, save_rp, fn->vreg_param_off[v]);
+        return;
+    }
+    if (fn->vreg_reg && v >= 0 && v < fn->nvregs && fn->vreg_reg[v] > 0) {
+        *srs_out = RS_NONE;
+        *lit_out = 1;
+        *val_out = fn->vreg_reg[v];
         return;
     }
     int slot = (v >= 0 && v < fn->nvregs) ? fn->vreg_slot[v] : 0;
-    *srs_out = RS_FP;
+    *srs_out = base_rs;
     *lit_out = 1;
-    *val_out = -slot;
+    *val_out = frame_off(use_fp, fn->frame_size, save_rp, -slot);
 }
 
-static void tag_last_temp(cg_t *cg, ir_func_t *fn, int dst_vreg, mcc_word_t d_off) {
-    if (mcc_target.opt_level >= 1 && dst_vreg >= 0 && dst_vreg < fn->nvregs &&
-        fn->vreg_single_local && fn->vreg_single_local[dst_vreg] &&
-        cg->ninsts > 0 && d_off != 0) {
-        m_inst_t *last = &cg->insts[cg->ninsts - 1];
-        if (last->kind == M_MOVE && last->auto_size && last->drs == RS_FP &&
-            last->dst == d_off && !last->dst_ref) {
-            last->temp_fp_off = d_off;
-        }
+static int reg_to_rs(mcc_word_t reg) {
+    if (reg == REG_RC) return RS_RC;
+    if (reg == REG_RB) return RS_RB;
+    if (reg == REG_RA) return RS_RA;
+    if (reg == REG_FP) return RS_FP;
+    if (reg == REG_SP) return RS_SP;
+    if (reg == REG_RP) return RS_RP;
+    if (reg == REG_IP) return RS_IP;
+    return -1;
+}
+
+static void tag_last_temp(cg_t *cg, ir_func_t *fn, int dst_vreg, int d_rs, mcc_word_t d_off) {
+    if (mcc_target.opt_level < 1 || dst_vreg < 0 || dst_vreg >= fn->nvregs ||
+        !fn->vreg_single_local || !fn->vreg_single_local[dst_vreg] || cg->ninsts <= 0) {
+        return;
+    }
+    int is_gp = (d_rs == RS_NONE &&
+                 (d_off == REG_RA || d_off == REG_RB || d_off == REG_RC || d_off == REG_RP));
+    int is_slot = (d_rs == RS_FP || d_rs == RS_SP);
+    if (!is_gp && !is_slot) return;
+    m_inst_t *last = &cg->insts[cg->ninsts - 1];
+    if (last->kind == M_MOVE && last->auto_size && !last->is_volatile &&
+        last->drs == d_rs && last->dst == d_off && !last->dst_ref) {
+        last->temp_valid = 1;
+        last->temp_drs = d_rs;
+        last->temp_dst = d_off;
     }
 }
 
-static mcc_word_t vreg_dst_off(ir_func_t *fn, int v) {
+static void vreg_dst(ir_func_t *fn, int v, int use_fp, int save_rp,
+                     int *drs_out, mcc_word_t *val_out) {
+    if (fn->vreg_reg && v >= 0 && v < fn->nvregs && fn->vreg_reg[v] > 0) {
+        *drs_out = RS_NONE;
+        *val_out = fn->vreg_reg[v];
+        return;
+    }
     int slot = (v >= 0 && v < fn->nvregs) ? fn->vreg_slot[v] : 0;
-    return -slot;
+    *drs_out = use_fp ? RS_FP : RS_SP;
+    *val_out = frame_off(use_fp, fn->frame_size, save_rp, -slot);
 }
 
 static int is_folded(ir_func_t *fn, int v) {
@@ -502,35 +544,39 @@ static int cg_is_pow2(mcc_uword_t x, int *sh_out) {
     return 1;
 }
 
-static void emit_div_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int is_mod) {
+static void emit_div_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int is_mod,
+                        int use_fp, int save_rp) {
+    int base_rs = use_fp ? RS_FP : RS_SP;
     int s1_srs = 0, s1_lit = 0; mcc_word_t s1_val = 0;
     int s2_srs = 0, s2_lit = 0; mcc_word_t s2_val = 0;
-    vreg_src(fn, in->src1, &s1_srs, &s1_lit, &s1_val);
-    vreg_src(fn, in->src2, &s2_srs, &s2_lit, &s2_val);
-    mcc_word_t d_off = vreg_dst_off(fn, in->dst);
+    vreg_src(fn, in->src1, use_fp, save_rp, &s1_srs, &s1_lit, &s1_val);
+    vreg_src(fn, in->src2, use_fp, save_rp, &s2_srs, &s2_lit, &s2_val);
+    int d_rs = base_rs;
+    mcc_word_t d_off = 0;
+    vreg_dst(fn, in->dst, use_fp, save_rp, &d_rs, &d_off);
 
     if (mcc_target.opt_level >= 2 && s2_srs == RS_NONE && s2_lit == 0) {
         int sh = 0;
         if (in->op == IR_UDIV && s2_val >= 1 && cg_is_pow2((mcc_uword_t)s2_val, &sh)) {
-            if (sh == 0) emit_move(cg, RS_FP, d_off, s1_srs, s1_lit, s1_val);
-            else emit_alu(cg, ALU_SHR, s1_srs, s1_lit, s1_val, RS_NONE, 0, sh, RS_FP, d_off);
-            tag_last_temp(cg, fn, in->dst, d_off);
+            if (sh == 0) emit_move(cg, d_rs, d_off, s1_srs, s1_lit, s1_val);
+            else emit_alu(cg, ALU_SHR, s1_srs, s1_lit, s1_val, RS_NONE, 0, sh, d_rs, d_off);
+            tag_last_temp(cg, fn, in->dst, d_rs, d_off);
             return;
         }
         if (in->op == IR_UMOD && s2_val >= 1 && cg_is_pow2((mcc_uword_t)s2_val, &sh)) {
-            if (sh == 0) emit_move(cg, RS_FP, d_off, RS_NONE, 0, 0);
-            else emit_alu(cg, ALU_AND, s1_srs, s1_lit, s1_val, RS_NONE, 0, s2_val - 1, RS_FP, d_off);
-            tag_last_temp(cg, fn, in->dst, d_off);
+            if (sh == 0) emit_move(cg, d_rs, d_off, RS_NONE, 0, 0);
+            else emit_alu(cg, ALU_AND, s1_srs, s1_lit, s1_val, RS_NONE, 0, s2_val - 1, d_rs, d_off);
+            tag_last_temp(cg, fn, in->dst, d_rs, d_off);
             return;
         }
         if (in->op == IR_DIV && s2_val == 1) {
-            emit_move(cg, RS_FP, d_off, s1_srs, s1_lit, s1_val);
-            tag_last_temp(cg, fn, in->dst, d_off);
+            emit_move(cg, d_rs, d_off, s1_srs, s1_lit, s1_val);
+            tag_last_temp(cg, fn, in->dst, d_rs, d_off);
             return;
         }
         if (in->op == IR_MOD && s2_val == 1) {
-            emit_move(cg, RS_FP, d_off, RS_NONE, 0, 0);
-            tag_last_temp(cg, fn, in->dst, d_off);
+            emit_move(cg, d_rs, d_off, RS_NONE, 0, 0);
+            tag_last_temp(cg, fn, in->dst, d_rs, d_off);
             return;
         }
     }
@@ -542,19 +588,21 @@ static void emit_div_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int is_mod) {
         emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, pcfg);
         emit_move(cg, RS_NONE, DIV_PORTAL_BASE + 0, s1_srs, s1_lit, s1_val);
         emit_move(cg, RS_NONE, DIV_PORTAL_BASE + 1, s2_srs, s2_lit, s2_val);
-        emit_move(cg, RS_FP, d_off, RS_NONE, 1, DIV_PORTAL_BASE + (is_mod ? 7 : 6));
+        emit_move(cg, d_rs, d_off, RS_NONE, 1, DIV_PORTAL_BASE + (is_mod ? 7 : 6));
         emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
         return;
     }
 
     cg->used_div = 1;
     emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
+    if (!use_fp && s1_srs == RS_SP) s1_val += 2;
+    if (!use_fp && s2_srs == RS_SP) s2_val += 2;
     emit_move(cg, RS_SP, 1, s1_srs, s1_lit, s1_val);
     emit_move(cg, RS_SP, 0, s2_srs, s2_lit, s2_val);
     emit_call(cg, is_mod ? "__rt_smod" : "__rt_sdiv");
     emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 2);
-    emit_move(cg, RS_FP, d_off, RS_NONE, 1, REG_RA);
-    tag_last_temp(cg, fn, in->dst, d_off);
+    emit_move(cg, d_rs, d_off, RS_NONE, 1, REG_RA);
+    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -579,7 +627,8 @@ static int has_later_inst(ir_func_t *fn, ir_bb_t *bb, ir_inst_t *in) {
 }
 
 static int fits_unsigned(mcc_word_t v, int bits);
-static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadic);
+static int fits_signed(mcc_word_t v, int bits);
+static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadic, int use_fp);
 
 static void emit_func(cg_t *cg, ir_func_t *fn) {
     char s1[96];
@@ -589,18 +638,33 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
     int dst_bits = is32 ? 12 : 24;
     int src_bits = is32 ? 12 : 32;
     int func_start = cg->ninsts;
+
+    int use_fp = fn->use_fp;
+    int save_rp = fn->save_rp;
+    int base_rs = use_fp ? RS_FP : RS_SP;
+    int total_sp = fn->frame_size + save_rp;
+
     mcc_fmt(s1, 96, "fn_%s", fn->name);
     mcc_fmt(epi_lbl, 96, ".L_%s_epi", fn->name);
 
     emit_label(cg, s1, !fn->is_static);
 
-    /* Compact prologue: SP-2 -> SP; #RP -> SP+1; #FP -> SP+0; #SP -> FP; SP-frame -> SP */
-    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
-    emit_move(cg, RS_SP, 1, RS_NONE, 1, REG_RP);
-    emit_move(cg, RS_SP, 0, RS_NONE, 1, REG_FP);
-    emit_move(cg, RS_NONE, REG_FP, RS_NONE, 1, REG_SP);
-    if (fn->frame_size > 0) {
-        emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -fn->frame_size);
+    if (use_fp) {
+        /* Compact FP prologue: SP-2 -> SP; #RP -> SP+1; #FP -> SP+0; #SP -> FP; SP-frame -> SP */
+        emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
+        emit_move(cg, RS_SP, 1, RS_NONE, 1, REG_RP);
+        emit_move(cg, RS_SP, 0, RS_NONE, 1, REG_FP);
+        emit_move(cg, RS_NONE, REG_FP, RS_NONE, 1, REG_SP);
+        if (fn->frame_size > 0) {
+            emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -fn->frame_size);
+        }
+    } else {
+        if (total_sp > 0) {
+            emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -total_sp);
+        }
+        if (save_rp) {
+            emit_move(cg, RS_SP, fn->frame_size, RS_NONE, 1, REG_RP);
+        }
     }
 
     for (ir_bb_t *bb = fn->bbs; bb; bb = bb->next) {
@@ -615,58 +679,64 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
 
             int s1_srs = 0, s1_lit = 0; mcc_word_t s1_val = 0;
             int s2_srs = 0, s2_lit = 0; mcc_word_t s2_val = 0;
-            if (in->src1 >= 0) vreg_src(fn, in->src1, &s1_srs, &s1_lit, &s1_val);
-            if (in->src2 >= 0) vreg_src(fn, in->src2, &s2_srs, &s2_lit, &s2_val);
-            mcc_word_t d_off = (in->dst >= 0) ? vreg_dst_off(fn, in->dst) : 0;
+            if (in->src1 >= 0) vreg_src(fn, in->src1, use_fp, save_rp, &s1_srs, &s1_lit, &s1_val);
+            if (in->src2 >= 0) vreg_src(fn, in->src2, use_fp, save_rp, &s2_srs, &s2_lit, &s2_val);
+            int d_rs = base_rs;
+            mcc_word_t d_off = 0;
+            if (in->dst >= 0) vreg_dst(fn, in->dst, use_fp, save_rp, &d_rs, &d_off);
 
             switch (in->op) {
                 case IR_IMM:
-                    emit_move(cg, RS_FP, d_off, RS_NONE, 0, in->imm);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_move(cg, d_rs, d_off, RS_NONE, 0, in->imm);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_MOV:
-                    emit_move(cg, RS_FP, d_off, s1_srs, s1_lit, s1_val);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    if (d_rs == RS_NONE && s1_srs == RS_NONE && s1_lit == 1 && d_off == s1_val) {
+                        break;
+                    }
+                    emit_move(cg, d_rs, d_off, s1_srs, s1_lit, s1_val);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_PARAM:
-                    emit_move(cg, RS_FP, d_off, RS_FP, 1, in->imm);
+                    emit_move(cg, d_rs, d_off, base_rs, 1, frame_off(use_fp, fn->frame_size, save_rp, in->imm));
                     break;
 
                 case IR_ADDR_LOCAL:
-                    emit_move(cg, RS_FP, d_off, RS_FP, 0, in->imm);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_move(cg, d_rs, d_off, base_rs, 0, frame_off(use_fp, fn->frame_size, save_rp, in->imm));
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_ADDR_GLOBAL:
                     if (strncmp(in->label, "_ls_", 4) == 0) mcc_fmt(s1, 96, "%s", in->label);
                     else mcc_fmt(s1, 96, "_g_%s", in->label);
-                    emit_move_ex(cg, RS_FP, d_off, NULL, RS_NONE, 0, 0, s1, 0);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_move_ex(cg, d_rs, d_off, NULL, RS_NONE, 0, 0, s1, 0);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_ADDR_FUNC:
                     mcc_fmt(s1, 96, "fn_%s", in->label);
-                    emit_move_ex(cg, RS_FP, d_off, NULL, RS_NONE, 0, 0, s1, 0);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_move_ex(cg, d_rs, d_off, NULL, RS_NONE, 0, 0, s1, 0);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_ADDR_STR:
                     mcc_fmt(s1, 96, ".L_str%d", (int)in->imm);
-                    emit_move_ex(cg, RS_FP, d_off, NULL, RS_NONE, 0, 0, s1, 0);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_move_ex(cg, d_rs, d_off, NULL, RS_NONE, 0, 0, s1, 0);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_LOAD:
                     if (mcc_target.opt_level >= 1 && s1_srs == RS_NONE && s1_lit == 0 &&
                         fits_unsigned(s1_val + in->imm, src_bits)) {
-                        emit_move(cg, RS_FP, d_off, RS_NONE, 1, s1_val + in->imm);
+                        emit_move(cg, d_rs, d_off, RS_NONE, 1, s1_val + in->imm);
                     } else {
                         emit_move(cg, RS_NONE, REG_RA, s1_srs, s1_lit, s1_val);
-                        emit_move(cg, RS_FP, d_off, RS_RA, 1, in->imm);
+                        emit_move(cg, d_rs, d_off, RS_RA, 1, in->imm);
                     }
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    if (in->is_volatile && cg->ninsts > 0) cg->insts[cg->ninsts - 1].is_volatile = 1;
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_STORE:
@@ -677,55 +747,69 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
                         emit_move(cg, RS_NONE, REG_RB, s1_srs, s1_lit, s1_val);
                         emit_move(cg, RS_RB, in->imm, s2_srs, s2_lit, s2_val);
                     }
+                    if (in->is_volatile && cg->ninsts > 0) cg->insts[cg->ninsts - 1].is_volatile = 1;
                     break;
 
                 case IR_LOAD_FP:
-                    emit_move(cg, RS_FP, d_off, RS_FP, 1, in->imm);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_move(cg, d_rs, d_off, base_rs, 1, frame_off(use_fp, fn->frame_size, save_rp, in->imm));
+                    if (in->is_volatile && cg->ninsts > 0) cg->insts[cg->ninsts - 1].is_volatile = 1;
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_STORE_FP:
-                    emit_move(cg, RS_FP, in->imm, s2_srs, s2_lit, s2_val);
+                    emit_move(cg, base_rs, frame_off(use_fp, fn->frame_size, save_rp, in->imm), s2_srs, s2_lit, s2_val);
+                    if (in->is_volatile && cg->ninsts > 0) cg->insts[cg->ninsts - 1].is_volatile = 1;
                     break;
 
-                case IR_ADD: emit_alu(cg, ALU_ADD, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
-                case IR_SUB: emit_alu(cg, ALU_SUB, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
+                case IR_ADD:
+                case IR_SUB: {
+                    mcc_word_t delta = (in->op == IR_ADD) ? s2_val : -s2_val;
+                    if (mcc_target.opt_level >= 1 && s2_srs == RS_NONE && s2_lit == 0) {
+                        emit_move(cg, RS_NONE, REG_RA, s1_srs, s1_lit, s1_val);
+                        emit_move(cg, d_rs, d_off, RS_RA, 0, delta);
+                    } else {
+                        emit_alu(cg, (in->op == IR_ADD) ? ALU_ADD : ALU_SUB,
+                                 s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off);
+                    }
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
+                    break;
+                }
                 case IR_MUL: {
                     int sh = 0;
                     if (mcc_target.opt_level >= 2 && s2_srs == RS_NONE && s2_lit == 0 &&
                         s2_val > 1 && cg_is_pow2((mcc_uword_t)s2_val, &sh)) {
-                        emit_alu(cg, ALU_SHL, s1_srs, s1_lit, s1_val, RS_NONE, 0, sh, RS_FP, d_off);
+                        emit_alu(cg, ALU_SHL, s1_srs, s1_lit, s1_val, RS_NONE, 0, sh, d_rs, d_off);
                     } else {
-                        emit_alu(cg, ALU_MUL, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off);
+                        emit_alu(cg, ALU_MUL, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off);
                     }
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
                 }
-                case IR_AND: emit_alu(cg, ALU_AND, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
-                case IR_OR:  emit_alu(cg, ALU_OR,  s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
-                case IR_XOR: emit_alu(cg, ALU_XOR, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
-                case IR_SHL: emit_alu(cg, ALU_SHL, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
-                case IR_SHR: emit_alu(cg, ALU_SHR, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
-                case IR_SAR: emit_alu(cg, ALU_ASR, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off); tag_last_temp(cg, fn, in->dst, d_off); break;
+                case IR_AND: emit_alu(cg, ALU_AND, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off); tag_last_temp(cg, fn, in->dst, d_rs, d_off); break;
+                case IR_OR:  emit_alu(cg, ALU_OR,  s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off); tag_last_temp(cg, fn, in->dst, d_rs, d_off); break;
+                case IR_XOR: emit_alu(cg, ALU_XOR, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off); tag_last_temp(cg, fn, in->dst, d_rs, d_off); break;
+                case IR_SHL: emit_alu(cg, ALU_SHL, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off); tag_last_temp(cg, fn, in->dst, d_rs, d_off); break;
+                case IR_SHR: emit_alu(cg, ALU_SHR, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off); tag_last_temp(cg, fn, in->dst, d_rs, d_off); break;
+                case IR_SAR: emit_alu(cg, ALU_ASR, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off); tag_last_temp(cg, fn, in->dst, d_rs, d_off); break;
 
                 case IR_DIV:
                 case IR_UDIV:
-                    emit_div_op(cg, fn, in, 0);
+                    emit_div_op(cg, fn, in, 0, use_fp, save_rp);
                     break;
 
                 case IR_MOD:
                 case IR_UMOD:
-                    emit_div_op(cg, fn, in, 1);
+                    emit_div_op(cg, fn, in, 1, use_fp, save_rp);
                     break;
 
                 case IR_NEG:
-                    emit_alu(cg, ALU_SUB, RS_NONE, 0, 0, s1_srs, s1_lit, s1_val, RS_FP, d_off);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_alu(cg, ALU_SUB, RS_NONE, 0, 0, s1_srs, s1_lit, s1_val, d_rs, d_off);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_NOT:
-                    emit_alu(cg, ALU_XOR, s1_srs, s1_lit, s1_val, RS_NONE, 0, -1, RS_FP, d_off);
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    emit_alu(cg, ALU_XOR, s1_srs, s1_lit, s1_val, RS_NONE, 0, -1, d_rs, d_off);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_CMP_EQ:
@@ -780,31 +864,41 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
                         }
                     }
                     if (in->op == IR_CMP_EQ) {
-                        emit_alu(cg, ALU_EQ, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off);
+                        emit_alu(cg, ALU_EQ, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off);
                     } else if (in->op == IR_CMP_NE) {
                         emit_alu(cg, ALU_EQ, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_NONE, REG_RA);
-                        emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, RS_FP, d_off);
+                        emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, d_rs, d_off);
                     } else if (in->op == IR_CMP_LT) {
-                        emit_alu(cg, ALU_LT, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off);
+                        emit_alu(cg, ALU_LT, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off);
                     } else if (in->op == IR_CMP_LE) {
                         emit_alu(cg, ALU_LT, s2_srs, s2_lit, s2_val, s1_srs, s1_lit, s1_val, RS_NONE, REG_RA);
-                        emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, RS_FP, d_off);
+                        emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, d_rs, d_off);
                     } else if (in->op == IR_CMP_ULT) {
-                        emit_alu(cg, ALU_LTU, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, RS_FP, d_off);
+                        emit_alu(cg, ALU_LTU, s1_srs, s1_lit, s1_val, s2_srs, s2_lit, s2_val, d_rs, d_off);
                     } else {
                         emit_alu(cg, ALU_LTU, s2_srs, s2_lit, s2_val, s1_srs, s1_lit, s1_val, RS_NONE, REG_RA);
-                        emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, RS_FP, d_off);
+                        emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, d_rs, d_off);
                     }
-                    tag_last_temp(cg, fn, in->dst, d_off);
+                    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     break;
 
                 case IR_JMP:
-                    if (mcc_target.opt_level >= 1 && bb->next && in->bb1 == bb->next) {
+                    if (mcc_target.opt_level >= 1 && in->bb1) {
                         int any = 0;
                         for (ir_inst_t *p = in->next; p; p = p->next) {
                             if (is_emitted_inst(fn, p)) { any = 1; break; }
                         }
-                        if (!any) break;
+                        if (!any) {
+                            ir_bb_t *cur = bb->next;
+                            while (cur && cur != in->bb1) {
+                                for (ir_inst_t *p = cur->head; p; p = p->next) {
+                                    if (is_emitted_inst(fn, p)) { any = 1; break; }
+                                }
+                                if (any) break;
+                                cur = cur->next;
+                            }
+                            if (cur == in->bb1 && !any) break;
+                        }
                     }
                     mcc_fmt(s1, 96, ".L_%s_bb%d", fn->name, in->bb1->id);
                     emit_jmp(cg, s1);
@@ -824,7 +918,8 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
                         emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -in->nargs);
                         for (int i = 0; i < in->nargs; i++) {
                             int as = 0, al = 0; mcc_word_t av = 0;
-                            vreg_src(fn, in->args[i], &as, &al, &av);
+                            vreg_src(fn, in->args[i], use_fp, save_rp, &as, &al, &av);
+                            if (!use_fp && as == RS_SP) av += in->nargs;
                             mcc_word_t off = in->is_variadic ? (mcc_word_t)i : (mcc_word_t)(in->nargs - 1 - i);
                             emit_move(cg, RS_SP, off, as, al, av);
                         }
@@ -833,6 +928,7 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
                         mcc_fmt(s1, 96, "fn_%s", in->label);
                         emit_call(cg, s1);
                     } else {
+                        if (!use_fp && in->nargs > 0 && s1_srs == RS_SP) s1_val += in->nargs;
                         emit_move(cg, RS_NONE, REG_RA, s1_srs, s1_lit, s1_val);
                         emit_move(cg, RS_NONE, REG_IP, RS_NONE, 1, REG_RA);
                     }
@@ -840,13 +936,13 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
                         emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, in->nargs);
                     }
                     if (in->dst >= 0) {
-                        emit_move(cg, RS_FP, d_off, RS_NONE, 1, REG_RA);
-                        tag_last_temp(cg, fn, in->dst, d_off);
+                        emit_move(cg, d_rs, d_off, RS_NONE, 1, REG_RA);
+                        tag_last_temp(cg, fn, in->dst, d_rs, d_off);
                     }
                     break;
 
                 case IR_RET:
-                    if (in->src1 >= 0) {
+                    if (in->src1 >= 0 && !(s1_srs == RS_NONE && s1_lit == 1 && s1_val == REG_RA)) {
                         emit_move(cg, RS_NONE, REG_RA, s1_srs, s1_lit, s1_val);
                     }
                     if (mcc_target.opt_level >= 1 && !has_later_inst(fn, bb, in)) break;
@@ -864,13 +960,22 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
     }
 
     emit_label(cg, epi_lbl, 0);
-    emit_move(cg, RS_NONE, REG_RP, RS_FP, 1, 1);
-    emit_move(cg, RS_NONE, REG_SP, RS_FP, 0, 2);
-    emit_move(cg, RS_NONE, REG_FP, RS_FP, 1, 0);
+    if (use_fp) {
+        emit_move(cg, RS_NONE, REG_RP, RS_FP, 1, 1);
+        emit_move(cg, RS_NONE, REG_SP, RS_FP, 0, 2);
+        emit_move(cg, RS_NONE, REG_FP, RS_FP, 1, 0);
+    } else {
+        if (save_rp) {
+            emit_move(cg, RS_NONE, REG_RP, RS_SP, 1, fn->frame_size);
+        }
+        if (total_sp > 0) {
+            emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, total_sp);
+        }
+    }
     emit_ret(cg);
 
     if (mcc_target.opt_level >= 1) {
-        peephole_range(cg, func_start, fn->pinned_words, fn->is_variadic);
+        peephole_range(cg, func_start, fn->pinned_words, fn->is_variadic, use_fp);
     }
 }
 
@@ -1007,14 +1112,15 @@ static int cache_matches(const cg_val_cache_t *c, const m_inst_t *it) {
     return strcmp(c->src_ref, it->src_ref) == 0;
 }
 
-static int cacheable_src(const m_inst_t *it) {
+static int cacheable_src(const m_inst_t *it, int base_rs) {
     if (it->srs == RS_NONE && it->lit == 0) return 1;
-    if (it->srs == RS_FP && it->lit == 0) return 1;
-    if (it->srs == RS_FP && it->lit == 1 && !it->src_ref) return 1;
+    if (it->srs == base_rs && it->lit == 0) return 1;
+    if (it->srs == base_rs && it->lit == 1 && !it->src_ref) return 1;
     return 0;
 }
 
-static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadic) {
+static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadic, int use_fp) {
+    int base_rs = use_fp ? RS_FP : RS_SP;
     if (start < 0) start = 0;
     /* Phase A: temp-slot forwarding (adjacent + across batched SP-N args) */
     for (int pass = 0; pass < 4; pass++) {
@@ -1025,15 +1131,19 @@ static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadi
         for (int i = start; i < cg->ninsts; i++) {
             if (dead[i - start]) continue;
             m_inst_t *a = &cg->insts[i];
-            if (a->kind != M_MOVE || !a->auto_size || a->temp_fp_off == 0 ||
-                a->drs != RS_FP || a->dst != a->temp_fp_off || a->dst_ref) {
+            if (a->kind != M_MOVE || !a->auto_size || !a->temp_valid ||
+                a->drs != a->temp_drs || a->dst != a->temp_dst || a->dst_ref) {
                 continue;
             }
-            /* Pattern 1: a (SRC ~> FP-k), b (#FP-k ~> DST) */
-            if (i + 1 < cg->ninsts && !dead[i + 1 - start]) {
+            /* Pattern 1: a (SRC ~> T), b (#T ~> DST) for both stack slots and GP regs */
+            if (!a->is_volatile && i + 1 < cg->ninsts && !dead[i + 1 - start]) {
                 m_inst_t *b = &cg->insts[i + 1];
-                if (b->kind == M_MOVE && b->auto_size && b->srs == RS_FP &&
-                    b->lit == 1 && b->src == a->temp_fp_off && !b->src_ref &&
+                int gp_ok = 1;
+                if (a->temp_drs == RS_NONE && b->drs == reg_to_rs(a->temp_dst)) {
+                    gp_ok = 0;
+                }
+                if (gp_ok && b->kind == M_MOVE && b->auto_size && !b->is_volatile &&
+                    b->srs == a->temp_drs && b->lit == 1 && b->src == a->temp_dst && !b->src_ref &&
                     !(a->src_ref && b->dst_ref)) {
                     b->srs = a->srs;
                     b->lit = a->lit;
@@ -1041,12 +1151,17 @@ static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadi
                     b->src_ref = a->src_ref;
                     a->src_ref = NULL;
                     dead[i - start] = 1;
+                    if (b->drs == RS_NONE && b->srs == RS_NONE && b->lit == 1 &&
+                        !b->dst_ref && !b->src_ref && b->dst == b->src &&
+                        b->dst >= REG_RP && b->dst <= REG_RC) {
+                        dead[i + 1 - start] = 1;
+                    }
                     changed = 1;
                     continue;
                 }
             }
-            /* Pattern 2: a (SRC ~> FP-k), s (SP-N ~> SP), 0..16 SP+off stores, b (#FP-k ~> SP+off) */
-            if (i + 2 < cg->ninsts && !dead[i + 1 - start]) {
+            /* Pattern 2: a (SRC ~> FP+k), s (SP-N ~> SP), 0..16 SP+off stores, b (#FP+k ~> SP+off) */
+            if (use_fp && a->temp_drs == RS_FP && i + 2 < cg->ninsts && !dead[i + 1 - start]) {
                 m_inst_t *s = &cg->insts[i + 1];
                 int a_reads_sp = (a->srs == RS_SP || (a->srs == RS_NONE && a->lit == 1 && a->src == REG_SP));
                 if (!a_reads_sp &&
@@ -1059,7 +1174,7 @@ static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadi
                         if (dead[j - start]) continue;
                         m_inst_t *m = &cg->insts[j];
                         if (m->kind != M_MOVE || !m->auto_size || m->drs != RS_SP || m->dst_ref) break;
-                        if (m->srs == RS_FP && m->lit == 1 && m->src == a->temp_fp_off && !m->src_ref) {
+                        if (m->srs == RS_FP && m->lit == 1 && m->src == a->temp_dst && !m->src_ref) {
                             m->srs = a->srs;
                             m->lit = a->lit;
                             m->src = a->src;
@@ -1070,6 +1185,34 @@ static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadi
                             break;
                         }
                     }
+                }
+            }
+        }
+        /* Pattern 3: dead store to BASE+k overwritten in same BB before any read */
+        for (int i = start; i < cg->ninsts; i++) {
+            if (dead[i - start]) continue;
+            m_inst_t *a = &cg->insts[i];
+            if (a->kind != M_MOVE || !a->auto_size || a->drs != base_rs || a->dst_ref || a->is_volatile) continue;
+            mcc_word_t k = a->dst;
+            for (int j = i + 1; j < cg->ninsts; j++) {
+                if (dead[j - start]) continue;
+                m_inst_t *b = &cg->insts[j];
+                if (b->kind != M_MOVE || !b->auto_size || b->is_volatile ||
+                    (b->drs == RS_NONE && !b->dst_ref && b->dst == REG_IP) ||
+                    (b->drs == RS_NONE && !b->dst_ref && (b->dst == REG_FP || b->dst == REG_SP))) {
+                    break;
+                }
+                if (b->srs == base_rs && b->lit == 1 && b->src == k && !b->src_ref) {
+                    break;
+                }
+                if ((pinned_words > 0 || is_variadic) &&
+                    b->lit == 1 && b->srs != RS_NONE && b->srs != base_rs) {
+                    break;
+                }
+                if (b->drs == base_rs && b->dst == k && !b->dst_ref) {
+                    dead[i - start] = 1;
+                    changed = 1;
+                    break;
                 }
             }
         }
@@ -1108,13 +1251,17 @@ static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadi
                 continue;
             }
             int slot = cache_slot_for_dst(it);
+            if (it->is_volatile) {
+                if (slot >= 0) cache[slot].valid = 0;
+                continue;
+            }
             if (slot >= 0) {
                 if (cache_matches(&cache[slot], it)) {
                     dead[i - start] = 1;
                     changed = 1;
                     continue;
                 }
-                if (cacheable_src(it)) {
+                if (cacheable_src(it, base_rs)) {
                     cache[slot].valid = 1;
                     cache[slot].srs = it->srs;
                     cache[slot].lit = it->lit;
@@ -1128,17 +1275,17 @@ static void peephole_range(cg_t *cg, int start, int pinned_words, int is_variadi
             if (it->drs == RS_NONE && !it->dst_ref &&
                 (it->dst == REG_FP || it->dst == REG_SP)) {
                 memset(cache, 0, sizeof(cache));
-            } else if (it->drs == RS_FP && !it->dst_ref) {
+            } else if (it->drs == base_rs && !it->dst_ref) {
                 for (int c = 0; c < 4; c++) {
-                    if (cache[c].valid && cache[c].srs == RS_FP &&
+                    if (cache[c].valid && cache[c].srs == base_rs &&
                         cache[c].lit == 1 && cache[c].src == it->dst) {
                         cache[c].valid = 0;
                     }
                 }
             } else if (it->drs != RS_NONE || it->dst_ref || it->dst >= 0x40) {
                 for (int c = 0; c < 4; c++) {
-                    if (cache[c].valid && cache[c].srs == RS_FP && cache[c].lit == 1 &&
-                        (is_variadic || (cache[c].src < 0 && cache[c].src >= -pinned_words))) {
+                    if (cache[c].valid && cache[c].srs == base_rs && cache[c].lit == 1 &&
+                        (is_variadic || !use_fp || (cache[c].src < 0 && cache[c].src >= -pinned_words))) {
                         cache[c].valid = 0;
                     }
                 }
@@ -1568,15 +1715,39 @@ void codegen_mayn(ir_prog_t *prog, int out_fd) {
         if (cg.syms[i].is_global) n_exp++;
     }
 
+    /* Collect hardware resource requirements (7 words each, matching mexe_resource_req_t) */
+    mcc_uword_t res_reqs[8 * 7];
+    int n_res_reqs = 0;
+    if (mcc_target.div_mode == DIV_PORTAL && cg.used_div) {
+        int p = n_res_reqs * 7;
+        res_reqs[p + 0] = TILE_DIV; res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
+        res_reqs[p + 4] = PORTAL_DIV; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
+        n_res_reqs++;
+    }
+    if (mcc_target.has_hw_fpu) {
+        int p = n_res_reqs * 7;
+        res_reqs[p + 0] = 0x700; /* TILE_FPU */ res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
+        res_reqs[p + 4] = 6; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
+        n_res_reqs++;
+    }
+    if (mcc_target.has_dma) {
+        int p = n_res_reqs * 7;
+        res_reqs[p + 0] = 0x500; /* TILE_DMA */ res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
+        res_reqs[p + 4] = 4; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
+        n_res_reqs++;
+    }
+
     /* Write MOBJ v2 header (6 words) */
     int bits = (int)mcc_target.arch;
+    mcc_uword_t mobj_flags = (mcc_uword_t)2 | (n_res_reqs > 0 ? (mcc_uword_t)0x100 : 0);
+
     mcc_uword_t hdr[6];
     hdr[0] = (mcc_uword_t)MOBJ_MAGIC;
     hdr[1] = (mcc_uword_t)bits;
     hdr[2] = (mcc_uword_t)n_code;
     hdr[3] = (mcc_uword_t)n_exp;
     hdr[4] = (mcc_uword_t)n_relocs;
-    hdr[5] = (mcc_uword_t)2;
+    hdr[5] = mobj_flags;
     mcc_write_words(out_fd, hdr, 6, bits);
 
     /* Write code/data section */
@@ -1609,6 +1780,13 @@ void codegen_mayn(ir_prog_t *prog, int out_fd) {
         }
         mcc_write_words(out_fd, rbuf, n_relocs * 11, bits);
         free(rbuf);
+    }
+
+    /* Write optional MOBJ resource requirement table */
+    if (n_res_reqs > 0) {
+        mcc_uword_t nword = (mcc_uword_t)n_res_reqs;
+        mcc_write_words(out_fd, &nword, 1, bits);
+        mcc_write_words(out_fd, res_reqs, n_res_reqs * 7, bits);
     }
 
     /* Cleanup */

@@ -50,6 +50,7 @@ typedef struct ir_inst {
     int *args;         /* call arg vregs */
     int nargs;
     int is_variadic;   /* for IR_CALL */
+    int is_volatile;   /* for IR_LOAD / IR_STORE / IR_LOAD_FP / IR_STORE_FP */
     struct ir_inst *prev;
     struct ir_inst *next;
 } ir_inst_t;
@@ -65,6 +66,7 @@ struct ir_bb {
 typedef struct ir_func {
     const char *name;
     int is_static;
+    int is_inline;
     int is_variadic;
     ir_bb_t *entry;
     ir_bb_t *bbs;
@@ -72,12 +74,15 @@ typedef struct ir_func {
     int nvregs;
     int pinned_words;      /* fixed FP-relative words for addr-taken/aggregates */
     int *vreg_slot;        /* positive offset d meaning [FP - d], or 0 if unused/folded */
+    int *vreg_reg;         /* non-zero core reg (1=RP,4=RA,5=RB,6=RC) if reg-allocated */
     int *vreg_is_imm;      /* 1 if single-use immediate folded into consumer */
     int *vreg_uses;        /* use count per vreg after optimization */
     int *vreg_param_off;   /* positive FP+off if read-only param kept at [FP + off] */
     int *vreg_single_local;/* 1 if single-def, single-use local in one BB */
     mcc_word_t *vreg_imm_val;
     int frame_size;        /* total frame words below FP */
+    int use_fp;            /* 1 if FP frame is used, 0 if SP-relative */
+    int save_rp;           /* 1 if RP is saved on stack */
     int *param_vregs;
     int *param_fp_off;
     int nparams;
@@ -91,6 +96,7 @@ typedef struct {
 } ir_prog_t;
 
 ir_prog_t *ir_lower_program(mcc_arena_t *arena, prog_t *prog);
+void ir_inline_program(mcc_arena_t *arena, ir_prog_t *prog);
 void ir_optimize_func(mcc_arena_t *arena, ir_func_t *fn);
 void slot_alloc_func(mcc_arena_t *arena, ir_func_t *fn);
 void codegen_mayn(ir_prog_t *prog, int out_fd);

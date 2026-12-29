@@ -18,7 +18,12 @@ static void usage(void) {
         "  -mdma               Enable DMA engine macros (__MAYN_DMA__)\n"
         "  -mfpu               Enable FPU engine macros (__MAYN_FPU__)\n"
         "  -I<dir>             Add include search path\n"
-        "  -D<name>[=val]      Define preprocessor macro\n";
+        "  -D<name>[=val]      Define preprocessor macro\n"
+        "  -Wall, -Wextra      Enable diagnostic warning sets\n"
+        "  -Werror[=<warn>]    Treat warnings (or specific warning) as errors\n"
+        "  -W<warn>, -Wno-<w>  Enable/disable individual warning\n"
+        "  -w                  Inhibit all warnings\n"
+        "  -ferror-limit=<N>   Stop after N errors (default: 20)\n";
     mcc_write(STDERR_FILENO, msg, (int)strlen(msg));
     mcc_exit(1);
 }
@@ -44,6 +49,8 @@ int main(int argc, char **argv) {
 
     const char *in_path = NULL;
     const char *out_path = NULL;
+
+    mcc_diag_init();
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -100,6 +107,8 @@ int main(int argc, char **argv) {
             } else {
                 pp_define(def, "1");
             }
+        } else if (mcc_diag_parse_flag(arg)) {
+            /* handled by diagnostic config */
         } else if (arg[0] == '-') {
             usage();
         } else {
@@ -114,6 +123,7 @@ int main(int argc, char **argv) {
         mcc_target.div_mode = mcc_target.mexe_mode ? DIV_SYSCALL : DIV_SOFT;
     }
 
+    mcc_diag.main_file = in_path;
     char *pp_src = pp_preprocess_file(in_path);
 
     mcc_arena_t arena;
@@ -124,8 +134,10 @@ int main(int argc, char **argv) {
 
     prog_t *prog = parse_program(&arena, toks);
     sema_check(&arena, prog);
+    mcc_diag_finish();
 
     ir_prog_t *ir = ir_lower_program(&arena, prog);
+    ir_inline_program(&arena, ir);
     for (ir_func_t *fn = ir->funcs; fn; fn = fn->next) {
         ir_optimize_func(&arena, fn);
         slot_alloc_func(&arena, fn);

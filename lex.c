@@ -81,13 +81,14 @@ static int parse_escape(const char **p) {
     }
 }
 
-static token_t *new_tok(mcc_arena_t *a, tok_kind_t kind, const char *text, size_t len, const char *file, int line) {
+static token_t *new_tok(mcc_arena_t *a, tok_kind_t kind, const char *text, size_t len, const char *file, int line, int col) {
     token_t *t = arena_alloc(a, sizeof(token_t));
     t->kind = kind;
     t->text = arena_strndup(a, text, len);
     t->len = len;
     t->file = file;
     t->line = line;
+    t->col = col;
     return t;
 }
 
@@ -96,14 +97,58 @@ token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename)
     memset(&head, 0, sizeof(head));
     token_t *cur = &head;
     const char *p = src;
+    const char *cur_file = filename;
+    const char *line_start = src;
     int line = 1;
+    int at_bol = 1;
 
     while (*p) {
-        if (*p == '\n') { line++; p++; continue; }
+        if (*p == '\n') { line++; p++; line_start = p; at_bol = 1; continue; }
         if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f') {
             p++;
             continue;
         }
+
+        /* Line markers emitted by pp.c: # <line> ["<file>"] or #line <line> ["<file>"] */
+        if (at_bol && *p == '#') {
+            const char *q = p + 1;
+            while (*q == ' ' || *q == '\t') q++;
+            if (strncmp(q, "line", 4) == 0 && (q[4] == ' ' || q[4] == '\t')) {
+                q += 4;
+                while (*q == ' ' || *q == '\t') q++;
+            }
+            if (isdigit((unsigned char)*q)) {
+                int new_line = 0;
+                while (isdigit((unsigned char)*q)) {
+                    new_line = new_line * 10 + (*q - '0');
+                    q++;
+                }
+                while (*q == ' ' || *q == '\t') q++;
+                if (*q == '"') {
+                    q++;
+                    const char *fstart = q;
+                    while (*q && *q != '"' && *q != '\n') q++;
+                    if (q > fstart) cur_file = arena_strndup(arena, fstart, (size_t)(q - fstart));
+                    if (*q == '"') q++;
+                }
+                while (*q && *q != '\n') q++;
+                if (*q == '\n') q++;
+                line = (new_line > 0) ? new_line : line;
+                p = q;
+                line_start = p;
+                at_bol = 1;
+                continue;
+            }
+            while (*q && *q != '\n') q++;
+            if (*q == '\n') { q++; line++; }
+            p = q;
+            line_start = p;
+            at_bol = 1;
+            continue;
+        }
+
+        int col = (int)(p - line_start) + 1;
+        at_bol = 0;
 
         /* Identifier or keyword */
         if (isalpha((unsigned char)*p) || *p == '_') {
@@ -111,7 +156,7 @@ token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename)
             while (isalnum((unsigned char)*p) || *p == '_') p++;
             size_t len = (size_t)(p - start);
             tok_kind_t k = lookup_kw(start, len);
-            cur = cur->next = new_tok(arena, k, start, len, filename, line);
+            cur = cur->next = new_tok(arena, k, start, len, cur_file, line, col);
             continue;
         }
 
@@ -149,7 +194,7 @@ token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename)
                 if (*p == 'l' || *p == 'L') is_l++;
                 p++;
             }
-            token_t *t = new_tok(arena, TOK_NUM, start, (size_t)(p - start), filename, line);
+            token_t *t = new_tok(arena, TOK_NUM, start, (size_t)(p - start), cur_file, line, col);
             t->ival = val;
             t->is_unsigned = is_u;
             t->is_long = is_l;
@@ -162,9 +207,13 @@ token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename)
             const char *start = p++;
             int val = 0;
             if (*p == '\\') val = parse_escape(&p);
-            else if (*p) val = (unsigned char)*p++;
-            if (*p == '\'') p++;
-            token_t *t = new_tok(arena, TOK_NUM, start, (size_t)(p - start), filename, line);
+            else if (*p && *p != '\n') val = (unsigned char)*p++;
+            if (*p == '\'') {
+                p++;
+            } else {
+                mcc_error_at(cur_file, line, col, "unterminated character literal");
+            }
+            token_t *t = new_tok(arena, TOK_NUM, start, (size_t)(p - start), cur_file, line, col);
             t->ival = (mcc_uword_t)val;
             cur = cur->next = t;
             continue;
@@ -175,22 +224,28 @@ token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename)
             sbuf_t sb;
             sb_init(&sb);
             int str_line = line;
+            int str_col = col;
             for (;;) {
                 p++; /* skip '"' */
                 while (*p && *p != '"') {
-                    if (*p == '\n') { line++; p++; continue; }
+                    if (*p == '\n') {
+                        mcc_error_at(cur_file, str_line, str_col, "unterminated string literal");
+                        line++; p++; line_start = p;
+                        break;
+                    }
                     if (*p == '\\') sb_putc(&sb, (char)parse_escape(&p));
                     else sb_putc(&sb, *p++);
                 }
                 if (*p == '"') p++;
+                else if (!*p) mcc_error_at(cur_file, str_line, str_col, "unterminated string literal");
                 while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-                    if (*p == '\n') line++;
+                    if (*p == '\n') { line++; p++; line_start = p; continue; }
                     p++;
                 }
                 if (*p != '"') break;
             }
             const char *sdata = sb.data ? sb.data : "";
-            token_t *t = new_tok(arena, TOK_STR, sdata, sb.len, filename, str_line);
+            token_t *t = new_tok(arena, TOK_STR, sdata, sb.len, cur_file, str_line, str_col);
             sb_free(&sb);
             cur = cur->next = t;
             continue;
@@ -248,12 +303,13 @@ token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename)
                 case '>': k = TOK_GT; break;
                 case '=': k = TOK_ASSIGN; break;
                 default:
-                    mcc_die(filename, line, "unexpected character '%c'", start[0]);
+                    mcc_error_at(cur_file, line, col, "unexpected character '%c'", start[0]);
+                    continue;
             }
         }
-        cur = cur->next = new_tok(arena, k, start, (size_t)(p - start), filename, line);
+        cur = cur->next = new_tok(arena, k, start, (size_t)(p - start), cur_file, line, col);
     }
 
-    cur->next = new_tok(arena, TOK_EOF, "", 0, filename, line);
+    cur->next = new_tok(arena, TOK_EOF, "", 0, cur_file, line, (int)(p - line_start) + 1);
     return head.next;
 }

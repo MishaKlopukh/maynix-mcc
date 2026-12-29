@@ -208,8 +208,8 @@ int main(int argc, char **argv) {
         char s_str[64], d_str[64];
         fmt_op(s_str, sizeof(s_str), srs, lit, src, 0);
         fmt_op(d_str, sizeof(d_str), drs, 0, dst, 1);
-        printf("  %04llx:  [%s] %-18s ~> %s",
-               (unsigned long long)i, swi ? "SWI" : "DWI", s_str, d_str);
+        printf("  %04llx:  %-18s %s %s",
+               (unsigned long long)i, s_str, swi ? "->" : "=>", d_str);
         if (srs == 7 && lit == 0) {
             int64_t tgt = (int64_t)i + src;
             printf("  ; -> 0x%llx", (unsigned long long)tgt);

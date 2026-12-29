@@ -49,6 +49,7 @@ typedef struct token {
     int is_long;
     const char *file;
     int line;
+    int col;
     struct token *next;
 } token_t;
 

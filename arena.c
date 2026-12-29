@@ -24,6 +24,8 @@ mcc_target_t mcc_target = {
     .compile_only = 0
 };
 
+mcc_diag_cfg_t mcc_diag;
+
 /* -------------------------------------------------------------------------- */
 /* Memory Helpers (portable between Maynix word-heap and host byte-heap)      */
 /* -------------------------------------------------------------------------- */
@@ -212,31 +214,332 @@ static void write_stderr_str(const char *s) {
     if (len > 0) mcc_write(STDERR_FILENO, s, len);
 }
 
-void mcc_die(const char *file, int line, const char *fmt, ...) {
-    static char hdr[128];
-    static char msg[256];
+static const char *warn_flag_name(mcc_warn_kind_t k) {
+    switch (k) {
+        case W_UNUSED_VAR:     return "unused-variable";
+        case W_UNUSED_PARAM:   return "unused-parameter";
+        case W_UNUSED_FUNC:    return "unused-function";
+        case W_UNINITIALIZED:  return "uninitialized";
+        case W_RETURN_TYPE:    return "return-type";
+        case W_IMPLICIT_DECL:  return "implicit-function-declaration";
+        case W_INT_CONVERSION: return "int-conversion";
+        case W_SIGN_COMPARE:   return "sign-compare";
+        case W_SHADOW:         return "shadow";
+        case W_UNREACHABLE:    return "unreachable-code";
+        case W_SHIFT_COUNT:    return "shift-count-overflow";
+        case W_DIV_ZERO:       return "div-by-zero";
+        case W_PARENTHESES:    return "parentheses";
+        case W_CPP:            return "cpp";
+        default:               return NULL;
+    }
+}
+
+static mcc_warn_kind_t lookup_warn_name(const char *name) {
+    if (strcmp(name, "incompatible-pointer-types") == 0) return W_INT_CONVERSION;
+    for (int k = 1; k < W_COUNT; k++) {
+        const char *fn = warn_flag_name((mcc_warn_kind_t)k);
+        if (fn && strcmp(name, fn) == 0) return (mcc_warn_kind_t)k;
+    }
+    return W_NONE;
+}
+
+static void set_warn_group(const char *name, int val, int as_err) {
+    if (strcmp(name, "unused") == 0) {
+        mcc_warn_kind_t grp[3];
+        grp[0] = W_UNUSED_VAR;
+        grp[1] = W_UNUSED_PARAM;
+        grp[2] = W_UNUSED_FUNC;
+        for (int i = 0; i < 3; i++) {
+            if (as_err) {
+                mcc_diag.warn_error[grp[i]] = val;
+                if (val) mcc_diag.warn_enabled[grp[i]] = 1;
+            } else {
+                mcc_diag.warn_enabled[grp[i]] = val;
+            }
+        }
+        return;
+    }
+    mcc_warn_kind_t k = lookup_warn_name(name);
+    if (k != W_NONE) {
+        if (as_err) {
+            mcc_diag.warn_error[k] = val;
+            if (val) mcc_diag.warn_enabled[k] = 1;
+        } else {
+            mcc_diag.warn_enabled[k] = val;
+        }
+        return;
+    }
+    if (!mcc_diag.inhibit_warnings) {
+        mcc_warn_at(W_NONE, "<cmdline>", 0, 0, "unknown warning option '-W%s%s'",
+                    as_err ? (val ? "error=" : "no-error=") : (val ? "" : "no-"), name);
+    }
+}
+
+void mcc_diag_init(void) {
+    memset(&mcc_diag, 0, sizeof(mcc_diag));
+    mcc_diag.max_errors = 20;
+    mcc_diag.warn_enabled[W_RETURN_TYPE] = 1;
+    mcc_diag.warn_enabled[W_IMPLICIT_DECL] = 1;
+    mcc_diag.warn_enabled[W_INT_CONVERSION] = 1;
+    mcc_diag.warn_enabled[W_DIV_ZERO] = 1;
+    mcc_diag.warn_enabled[W_SHIFT_COUNT] = 1;
+    mcc_diag.warn_enabled[W_CPP] = 1;
+}
+
+int mcc_diag_parse_flag(const char *arg) {
+    if (!arg || arg[0] != '-') return 0;
+    if (strcmp(arg, "-w") == 0) {
+        mcc_diag.inhibit_warnings = 1;
+        return 1;
+    }
+    if (strncmp(arg, "-ferror-limit=", 14) == 0) {
+        mcc_diag.max_errors = (int)mcc_parse_int(arg + 14, NULL);
+        return 1;
+    }
+    if (strncmp(arg, "-fmax-errors=", 13) == 0) {
+        mcc_diag.max_errors = (int)mcc_parse_int(arg + 13, NULL);
+        return 1;
+    }
+    if (arg[1] != 'W') return 0;
+    const char *w = arg + 2;
+    if (strcmp(w, "all") == 0) {
+        mcc_diag.warn_enabled[W_UNUSED_VAR] = 1;
+        mcc_diag.warn_enabled[W_UNUSED_FUNC] = 1;
+        mcc_diag.warn_enabled[W_UNINITIALIZED] = 1;
+        mcc_diag.warn_enabled[W_RETURN_TYPE] = 1;
+        mcc_diag.warn_enabled[W_IMPLICIT_DECL] = 1;
+        mcc_diag.warn_enabled[W_INT_CONVERSION] = 1;
+        mcc_diag.warn_enabled[W_UNREACHABLE] = 1;
+        mcc_diag.warn_enabled[W_SHIFT_COUNT] = 1;
+        mcc_diag.warn_enabled[W_DIV_ZERO] = 1;
+        mcc_diag.warn_enabled[W_PARENTHESES] = 1;
+        mcc_diag.warn_enabled[W_CPP] = 1;
+        return 1;
+    }
+    if (strcmp(w, "extra") == 0) {
+        mcc_diag.warn_enabled[W_UNUSED_PARAM] = 1;
+        mcc_diag.warn_enabled[W_SIGN_COMPARE] = 1;
+        return 1;
+    }
+    if (strcmp(w, "error") == 0) {
+        mcc_diag.warnings_as_errors = 1;
+        return 1;
+    }
+    if (strcmp(w, "no-error") == 0) {
+        mcc_diag.warnings_as_errors = 0;
+        for (int k = 0; k < W_COUNT; k++) mcc_diag.warn_error[k] = 0;
+        return 1;
+    }
+    if (strncmp(w, "error=", 6) == 0) {
+        set_warn_group(w + 6, 1, 1);
+        return 1;
+    }
+    if (strncmp(w, "no-error=", 9) == 0) {
+        set_warn_group(w + 9, 0, 1);
+        return 1;
+    }
+    if (strncmp(w, "no-", 3) == 0) {
+        set_warn_group(w + 3, 0, 0);
+        return 1;
+    }
+    set_warn_group(w, 1, 0);
+    return 1;
+}
+
+static void print_source_caret(const char *file, int line, int col) {
+    if (!file || !file[0] || file[0] == '<' || line <= 0) return;
+    int fd = mcc_open(file, O_RDONLY);
+    if (fd < 0) return;
+
+    char chunk[256];
+    char line_buf[256];
+    int line_len = 0;
+    int cur_line = 1;
+    int found = 0;
+
+    for (;;) {
+        int n = mcc_read(fd, chunk, 256);
+        if (n <= 0) {
+            if (cur_line == line) found = 1;
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            char c = chunk[i];
+            if (c == '\n') {
+                if (cur_line == line) { found = 1; break; }
+                cur_line++;
+                line_len = 0;
+            } else if (cur_line == line && c != '\r') {
+                if (line_len < 254) line_buf[line_len++] = c;
+            }
+        }
+        if (found || cur_line > line) break;
+    }
+    mcc_close(fd);
+    if (!found) return;
+    line_buf[line_len] = '\0';
+
+    char lnum[32];
+    char gutter[48];
+    char spaces[48];
+    mcc_fmt(lnum, 32, "%d", line);
+    int nlen = (int)strlen(lnum);
+    int pad = (nlen < 5) ? (5 - nlen) : 0;
+    int gp = 0;
+    for (int i = 0; i < pad; i++) gutter[gp++] = ' ';
+    for (int i = 0; i < nlen; i++) gutter[gp++] = lnum[i];
+    gutter[gp++] = ' ';
+    gutter[gp++] = '|';
+    gutter[gp++] = ' ';
+    gutter[gp] = '\0';
+
+    int sp = 0;
+    for (int i = 0; i < pad + nlen; i++) spaces[sp++] = ' ';
+    spaces[sp++] = ' ';
+    spaces[sp++] = '|';
+    spaces[sp++] = ' ';
+    spaces[sp] = '\0';
+
+    write_stderr_str(gutter);
+    write_stderr_str(line_buf);
+    write_stderr_str("\n");
+
+    if (col > 0) {
+        char caret[260];
+        int cp = 0;
+        int target = col - 1;
+        if (target > line_len) target = line_len;
+        for (int i = 0; i < target && cp < 256; i++) {
+            caret[cp++] = (line_buf[i] == '\t') ? '\t' : ' ';
+        }
+        caret[cp++] = '^';
+        caret[cp] = '\0';
+        write_stderr_str(spaces);
+        write_stderr_str(caret);
+        write_stderr_str("\n");
+    }
+}
+
+static void emit_diag_hdr(const char *file, int line, int col, const char *level) {
+    char hdr[320];
+    const char *f = file ? file : "<input>";
+    if (line > 0 && col > 0) {
+        mcc_fmt(hdr, 320, "%s:%d:%d: %s: ", f, line, col, level);
+    } else if (line > 0) {
+        mcc_fmt(hdr, 320, "%s:%d: %s: ", f, line, level);
+    } else {
+        mcc_fmt(hdr, 320, "%s: %s: ", f, level);
+    }
+    write_stderr_str(hdr);
+}
+
+static void print_diag_summary(void) {
+    char buf[128];
+    if (mcc_diag.warning_count == 0 && mcc_diag.error_count == 0) return;
+    if (mcc_diag.warning_count > 0 && mcc_diag.error_count > 0) {
+        mcc_fmt(buf, 128, "%d warning%s and %d error%s generated.\n",
+                mcc_diag.warning_count, mcc_diag.warning_count == 1 ? "" : "s",
+                mcc_diag.error_count, mcc_diag.error_count == 1 ? "" : "s");
+    } else if (mcc_diag.error_count > 0) {
+        mcc_fmt(buf, 128, "%d error%s generated.\n",
+                mcc_diag.error_count, mcc_diag.error_count == 1 ? "" : "s");
+    } else {
+        mcc_fmt(buf, 128, "%d warning%s generated.\n",
+                mcc_diag.warning_count, mcc_diag.warning_count == 1 ? "" : "s");
+    }
+    write_stderr_str(buf);
+}
+
+void mcc_error_at(const char *file, int line, int col, const char *fmt, ...) {
+    char msg[256];
     va_list ap;
-    mcc_fmt(hdr, 128, "mcc error (%s:%d): ", file ? file : "<input>", line);
     va_start(ap, fmt);
     mcc_fmt_va(msg, 256, fmt, ap);
     va_end(ap);
-    write_stderr_str(hdr);
+    emit_diag_hdr(file, line, col, "error");
     write_stderr_str(msg);
     write_stderr_str("\n");
+    print_source_caret(file, line, col);
+    mcc_diag.error_count++;
+    if (mcc_diag.max_errors > 0 && mcc_diag.error_count >= mcc_diag.max_errors) {
+        write_stderr_str("mcc: fatal error: too many errors emitted, stopping now\n");
+        print_diag_summary();
+        mcc_exit(1);
+    }
+}
+
+void mcc_warn_at(mcc_warn_kind_t kind, const char *file, int line, int col, const char *fmt, ...) {
+    if (mcc_diag.inhibit_warnings) return;
+    if (kind != W_NONE && !mcc_diag.warn_enabled[kind]) return;
+    int as_err = 0;
+    if (kind != W_NONE) {
+        as_err = mcc_diag.warnings_as_errors || mcc_diag.warn_error[kind];
+    }
+    char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    mcc_fmt_va(msg, 256, fmt, ap);
+    va_end(ap);
+    emit_diag_hdr(file, line, col, as_err ? "error" : "warning");
+    write_stderr_str(msg);
+    const char *fname = warn_flag_name(kind);
+    if (fname) {
+        char tag[64];
+        mcc_fmt(tag, 64, " [-W%s%s]", as_err ? "error=" : "", fname);
+        write_stderr_str(tag);
+    }
+    write_stderr_str("\n");
+    print_source_caret(file, line, col);
+    if (as_err) mcc_diag.error_count++;
+    else mcc_diag.warning_count++;
+}
+
+void mcc_note_at(const char *file, int line, int col, const char *fmt, ...) {
+    char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    mcc_fmt_va(msg, 256, fmt, ap);
+    va_end(ap);
+    emit_diag_hdr(file, line, col, "note");
+    write_stderr_str(msg);
+    write_stderr_str("\n");
+    print_source_caret(file, line, col);
+}
+
+void mcc_diag_finish(void) {
+    if (mcc_diag.error_count > 0) {
+        print_diag_summary();
+        mcc_exit(1);
+    }
+}
+
+void mcc_die(const char *file, int line, const char *fmt, ...) {
+    char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    mcc_fmt_va(msg, 256, fmt, ap);
+    va_end(ap);
+    emit_diag_hdr(file, line, 0, "error");
+    write_stderr_str(msg);
+    write_stderr_str("\n");
+    print_source_caret(file, line, 0);
     mcc_exit(1);
 }
 
 void mcc_warn(const char *file, int line, const char *fmt, ...) {
-    static char hdr[128];
-    static char msg[256];
+    if (mcc_diag.inhibit_warnings) return;
+    int as_err = mcc_diag.warnings_as_errors;
+    char msg[256];
     va_list ap;
-    mcc_fmt(hdr, 128, "mcc warning (%s:%d): ", file ? file : "<input>", line);
     va_start(ap, fmt);
     mcc_fmt_va(msg, 256, fmt, ap);
     va_end(ap);
-    write_stderr_str(hdr);
+    emit_diag_hdr(file, line, 0, as_err ? "error" : "warning");
     write_stderr_str(msg);
     write_stderr_str("\n");
+    print_source_caret(file, line, 0);
+    if (as_err) mcc_diag.error_count++;
+    else mcc_diag.warning_count++;
 }
 
 /* -------------------------------------------------------------------------- */

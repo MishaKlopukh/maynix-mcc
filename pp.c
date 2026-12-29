@@ -586,6 +586,8 @@ static void pp_process(sbuf_t *out, const char *path, int depth) {
     const char *p = src;
     int in_block_comment = 0;
 
+    sb_printf(out, "# 1 \"%s\"\n", path);
+
     while (*p) {
         /* Read logical line (joining backslash-newline continuations) */
         sbuf_t raw;
@@ -805,7 +807,10 @@ static void pp_process(sbuf_t *out, const char *path, int depth) {
                         free(inc);
                         pp_process(out, resolved, depth + 1);
                         free(resolved);
+                        sb_printf(out, "# %d \"%s\"", line_no + 1 + joined_lines, path);
                     }
+                } else if (strncmp(ls, "warning", 7) == 0 && !is_ident_char(ls[7])) {
+                    mcc_warn_at(W_CPP, path, line_no, 1, "#warning%s", ls + 7);
                 } else if (strncmp(ls, "error", 5) == 0 && !is_ident_char(ls[5])) {
                     mcc_die(path, line_no, "#error %s", ls + 5);
                 }
