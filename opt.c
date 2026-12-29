@@ -576,9 +576,33 @@ void ir_optimize_func(mcc_arena_t *arena, ir_func_t *fn) {
 #endif
                         } else folded = 0;
                         break;
-                    case IR_SHL: r = (mcc_word_t)((mcc_uword_t)a << b); break;
-                    case IR_SHR: r = (mcc_word_t)((mcc_uword_t)a >> b); break;
-                    case IR_SAR: r = a >> b; break;
+                    case IR_SHL:
+                        if (mcc_target.arch == ARCH_MAYN32) {
+                            mcc_uword_t m32 = (mcc_uword_t)0xFFFFFFFFUL;
+                            mcc_uword_t v32 = ((mcc_uword_t)a << ((mcc_uword_t)b & 31)) & m32;
+                            r = (v32 & (mcc_uword_t)0x80000000UL) ? (mcc_word_t)(v32 | ~m32) : (mcc_word_t)v32;
+                        } else {
+                            r = (mcc_word_t)((mcc_uword_t)a << ((mcc_uword_t)b & 63));
+                        }
+                        break;
+                    case IR_SHR:
+                        if (mcc_target.arch == ARCH_MAYN32) {
+                            mcc_uword_t m32 = (mcc_uword_t)0xFFFFFFFFUL;
+                            r = (mcc_word_t)(((mcc_uword_t)a & m32) >> ((mcc_uword_t)b & 31));
+                        } else {
+                            r = (mcc_word_t)((mcc_uword_t)a >> ((mcc_uword_t)b & 63));
+                        }
+                        break;
+                    case IR_SAR:
+                        if (mcc_target.arch == ARCH_MAYN32) {
+                            mcc_uword_t m32 = (mcc_uword_t)0xFFFFFFFFUL;
+                            mcc_uword_t v32 = (mcc_uword_t)a & m32;
+                            mcc_word_t s32 = (v32 & (mcc_uword_t)0x80000000UL) ? (mcc_word_t)(v32 | ~m32) : (mcc_word_t)v32;
+                            r = s32 >> ((mcc_uword_t)b & 31);
+                        } else {
+                            r = a >> ((mcc_uword_t)b & 63);
+                        }
+                        break;
                     case IR_AND: r = a & b; break;
                     case IR_OR:  r = a | b; break;
                     case IR_XOR: r = a ^ b; break;

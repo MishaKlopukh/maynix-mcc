@@ -42,6 +42,7 @@ int main(int argc, char **argv) {
 #else
     mcc_target.arch = ARCH_MAYN64;
 #endif
+    mcc_target.mexe_mode = 1;
 #else
     g_host_argc = argc;
     g_host_argv = argv;
@@ -143,12 +144,35 @@ int main(int argc, char **argv) {
         slot_alloc_func(&arena, fn);
     }
 
+#ifdef __MAYN__
+    const char *final_out = mcc_target.compile_only ? (out_path ? out_path : "out.mo") : "/tmp/.mcc_out.mo";
+#else
     const char *final_out = out_path ? out_path : "out.mo";
+#endif
     int fd = mcc_open(final_out, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) mcc_die(final_out, 0, "cannot open output file");
     codegen_mayn(ir, fd);
     mcc_close(fd);
 
     arena_free(&arena);
+#ifdef __MAYN__
+    if (!mcc_target.compile_only) {
+        const char *exe_out = out_path ? out_path : "a.out";
+        char *ld_av[5];
+        ld_av[0] = "/bin/ld";
+        ld_av[1] = "/tmp/.mcc_out.mo";
+        ld_av[2] = "-o";
+        ld_av[3] = (char *)exe_out;
+        ld_av[4] = (char *)0;
+        int pid = spawn("/bin/ld", ld_av, SPAWN_FG);
+        int rc = 1;
+        if (pid > 0) {
+            int st = 0;
+            if (waitpid(pid, &st, 0) > 0) rc = (st >> 8) & 0xFF;
+        }
+        unlink("/tmp/.mcc_out.mo");
+        return rc;
+    }
+#endif
     return 0;
 }

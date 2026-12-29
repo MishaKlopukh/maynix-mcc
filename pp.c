@@ -846,6 +846,7 @@ char *pp_preprocess_file(const char *path) {
 #ifdef __MAYN__
     pp_add_include_path("/include/libc");
     pp_add_include_path("/include/maynix");
+    pp_add_include_path("/etc");
 #endif
 
     sbuf_t out;

@@ -140,6 +140,7 @@ $(BUILD_DIR)/maynix64_test.img: selfhost tests/onchip_smoke.c $(BUILD_DIR)/mcc.l
 		-ld ../build/ld_native64.bin \
 		-b mcc=$(BUILD_DIR)/mcc64.mexe \
 		-b ld=../build/game_ld64.mexe \
+		-b sh=../build/game_sh64.mexe \
 		-f /src/onchip_smoke.c=tests/onchip_smoke.c \
 		-f /src/mcc.lst=$(BUILD_DIR)/mcc.lst \
 		-f /libc/string.c=../libc/string.c \
@@ -195,7 +196,7 @@ MAYN_C_MODS = \
 	kernel/io.c kernel/proc.c kernel/syscall.c kernel/main.c \
 	drivers/dma.c drivers/math_hw.c drivers/fb.c drivers/smp.c \
 	toolchain/dis.c \
-	user/bins.c user/vi.c user/coreutils.c user/wm.c user/sh.c
+	user/bins.c user/vi.c user/coreutils.c user/wm.c
 MAYN_GUI_APPS = flappy snake mines solitaire spider term calc edit files sysmon mde
 MAYN_CLI_APPS = hello fib opt bank
 MAYN_ALL_APPS = $(MAYN_GUI_APPS) $(MAYN_CLI_APPS)
@@ -218,7 +219,7 @@ test-maynix: $(TARGET) selfhost
 	$(MAYN_LD) -64 --org 0xF800 --entry _start -o $(MAYN_DIR)/stage2_64.bin $(CRT0_64) $(MAYN_DIR)/obj64/stage2.mo; \
 	./$(TARGET) -m32 -O2 -c -I../include/libc -I../include/maynix -o $(MAYN_DIR)/obj32/stage2.mo ../boot/stage2.c; \
 	$(MAYN_LD) -32 --org 0xF800 --entry _start -o $(MAYN_DIR)/stage2_32.bin $(CRT0_32) $(MAYN_DIR)/obj32/stage2.mo; \
-	MK_BINS="-b mcc=$(BUILD_DIR)/mcc64.mexe -b ld=../build/game_ld64.mexe"; \
+	MK_BINS="-b mcc=$(BUILD_DIR)/mcc64.mexe -b ld=../build/game_ld64.mexe -b sh=../build/game_sh64.mexe"; \
 	for a in $(MAYN_ALL_APPS); do \
 		./$(TARGET) -m64 -O2 -c --mexe -I../include/libc -I../include/maynix -o $(MAYN_DIR)/apps64/$$a.mo ../apps/$$a.c; \
 		$(MAYN_LD) -64 -f mexe --org 0x6000000000000 --entry _mexe_entry -o $(MAYN_DIR)/apps64/$$a.mexe $(MAYN_DIR)/apps64/$$a.mo; \
