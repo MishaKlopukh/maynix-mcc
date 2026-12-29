@@ -1,0 +1,259 @@
+/*
+ * lex.c — Lexer for mcc (native Maynix + host compatible)
+ */
+#include "lex.h"
+
+typedef struct {
+    const char *kw;
+    tok_kind_t  kind;
+} kw_entry_t;
+
+static const kw_entry_t keywords[] = {
+    {"void", TOK_VOID}, {"char", TOK_CHAR}, {"short", TOK_SHORT},
+    {"int", TOK_INT}, {"long", TOK_LONG},
+    {"signed", TOK_SIGNED}, {"__signed__", TOK_SIGNED},
+    {"unsigned", TOK_UNSIGNED}, {"float", TOK_FLOAT}, {"double", TOK_DOUBLE},
+    {"_Bool", TOK_BOOL},
+    {"const", TOK_CONST}, {"__const__", TOK_CONST},
+    {"volatile", TOK_VOLATILE}, {"__volatile__", TOK_VOLATILE},
+    {"static", TOK_STATIC}, {"extern", TOK_EXTERN},
+    {"inline", TOK_INLINE}, {"__inline__", TOK_INLINE},
+    {"register", TOK_REGISTER},
+    {"struct", TOK_STRUCT}, {"union", TOK_UNION},
+    {"enum", TOK_ENUM}, {"typedef", TOK_TYPEDEF}, {"sizeof", TOK_SIZEOF},
+    {"if", TOK_IF}, {"else", TOK_ELSE}, {"while", TOK_WHILE}, {"do", TOK_DO},
+    {"for", TOK_FOR}, {"switch", TOK_SWITCH}, {"case", TOK_CASE},
+    {"default", TOK_DEFAULT}, {"break", TOK_BREAK}, {"continue", TOK_CONTINUE},
+    {"return", TOK_RETURN}, {"goto", TOK_GOTO},
+    {"asm", TOK_ASM}, {"__asm__", TOK_ASM}, {"__asm", TOK_ASM},
+    {NULL, TOK_EOF}
+};
+
+static tok_kind_t lookup_kw(const char *s, size_t len) {
+    for (int i = 0; keywords[i].kw; i++) {
+        if ((size_t)strlen(keywords[i].kw) == len && memcmp(keywords[i].kw, s, len) == 0) {
+            return keywords[i].kind;
+        }
+    }
+    return TOK_IDENT;
+}
+
+static int parse_escape(const char **p) {
+    (*p)++; /* skip '\' */
+    char c = **p;
+    if (!c) return 0;
+    if (c >= '0' && c <= '7') {
+        int val = 0;
+        int cnt = 0;
+        while (**p >= '0' && **p <= '7' && cnt < 3) {
+            val = val * 8 + (**p - '0');
+            (*p)++;
+            cnt++;
+        }
+        return val;
+    }
+    (*p)++;
+    switch (c) {
+        case 'n': return '\n';
+        case 't': return '\t';
+        case 'r': return '\r';
+        case '\\': return '\\';
+        case '\'': return '\'';
+        case '"': return '"';
+        case 'a': return '\a';
+        case 'b': return '\b';
+        case 'f': return '\f';
+        case 'v': return '\v';
+        case 'e': return 27;
+        case 'x': {
+            int val = 0;
+            while (isxdigit((unsigned char)**p)) {
+                char h = **p;
+                val *= 16;
+                if (h >= '0' && h <= '9') val += h - '0';
+                else if (h >= 'a' && h <= 'f') val += h - 'a' + 10;
+                else val += h - 'A' + 10;
+                (*p)++;
+            }
+            return val;
+        }
+        default: return (unsigned char)c;
+    }
+}
+
+static token_t *new_tok(mcc_arena_t *a, tok_kind_t kind, const char *text, size_t len, const char *file, int line) {
+    token_t *t = arena_alloc(a, sizeof(token_t));
+    t->kind = kind;
+    t->text = arena_strndup(a, text, len);
+    t->len = len;
+    t->file = file;
+    t->line = line;
+    return t;
+}
+
+token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename) {
+    token_t head;
+    memset(&head, 0, sizeof(head));
+    token_t *cur = &head;
+    const char *p = src;
+    int line = 1;
+
+    while (*p) {
+        if (*p == '\n') { line++; p++; continue; }
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\v' || *p == '\f') {
+            p++;
+            continue;
+        }
+
+        /* Identifier or keyword */
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *start = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            size_t len = (size_t)(p - start);
+            tok_kind_t k = lookup_kw(start, len);
+            cur = cur->next = new_tok(arena, k, start, len, filename, line);
+            continue;
+        }
+
+        /* Numeric literal */
+        if (isdigit((unsigned char)*p)) {
+            const char *start = p;
+            mcc_uword_t val = 0;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                p += 2;
+                while (isxdigit((unsigned char)*p)) {
+                    char c = *p++;
+                    val <<= 4;
+                    if (c >= '0' && c <= '9') val |= (mcc_uword_t)(c - '0');
+                    else if (c >= 'a' && c <= 'f') val |= (mcc_uword_t)(c - 'a' + 10);
+                    else val |= (mcc_uword_t)(c - 'A' + 10);
+                }
+            } else if (p[0] == '0' && (p[1] == 'b' || p[1] == 'B')) {
+                p += 2;
+                while (*p == '0' || *p == '1') {
+                    val = (val << 1) | (mcc_uword_t)(*p++ - '0');
+                }
+            } else if (p[0] == '0') {
+                p++;
+                while (*p >= '0' && *p <= '7') {
+                    val = (val << 3) | (mcc_uword_t)(*p++ - '0');
+                }
+            } else {
+                while (isdigit((unsigned char)*p)) {
+                    val = val * 10 + (mcc_uword_t)(*p++ - '0');
+                }
+            }
+            int is_u = 0, is_l = 0;
+            while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') {
+                if (*p == 'u' || *p == 'U') is_u = 1;
+                if (*p == 'l' || *p == 'L') is_l++;
+                p++;
+            }
+            token_t *t = new_tok(arena, TOK_NUM, start, (size_t)(p - start), filename, line);
+            t->ival = val;
+            t->is_unsigned = is_u;
+            t->is_long = is_l;
+            cur = cur->next = t;
+            continue;
+        }
+
+        /* Char literal */
+        if (*p == '\'') {
+            const char *start = p++;
+            int val = 0;
+            if (*p == '\\') val = parse_escape(&p);
+            else if (*p) val = (unsigned char)*p++;
+            if (*p == '\'') p++;
+            token_t *t = new_tok(arena, TOK_NUM, start, (size_t)(p - start), filename, line);
+            t->ival = (mcc_uword_t)val;
+            cur = cur->next = t;
+            continue;
+        }
+
+        /* String literal (with adjacent string concatenation) */
+        if (*p == '"') {
+            sbuf_t sb;
+            sb_init(&sb);
+            int str_line = line;
+            for (;;) {
+                p++; /* skip '"' */
+                while (*p && *p != '"') {
+                    if (*p == '\n') { line++; p++; continue; }
+                    if (*p == '\\') sb_putc(&sb, (char)parse_escape(&p));
+                    else sb_putc(&sb, *p++);
+                }
+                if (*p == '"') p++;
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                    if (*p == '\n') line++;
+                    p++;
+                }
+                if (*p != '"') break;
+            }
+            const char *sdata = sb.data ? sb.data : "";
+            token_t *t = new_tok(arena, TOK_STR, sdata, sb.len, filename, str_line);
+            sb_free(&sb);
+            cur = cur->next = t;
+            continue;
+        }
+
+        /* Multi-char operators */
+        const char *start = p;
+        tok_kind_t k = TOK_EOF;
+        if (p[0] == '.' && p[1] == '.' && p[2] == '.') { k = TOK_ELLIPSIS; p += 3; }
+        else if (p[0] == '<' && p[1] == '<' && p[2] == '=') { k = TOK_LSH_ASSIGN; p += 3; }
+        else if (p[0] == '>' && p[1] == '>' && p[2] == '=') { k = TOK_RSH_ASSIGN; p += 3; }
+        else if (p[0] == '-' && p[1] == '>') { k = TOK_ARROW; p += 2; }
+        else if (p[0] == '+' && p[1] == '+') { k = TOK_INC; p += 2; }
+        else if (p[0] == '-' && p[1] == '-') { k = TOK_DEC; p += 2; }
+        else if (p[0] == '<' && p[1] == '<') { k = TOK_LSHIFT; p += 2; }
+        else if (p[0] == '>' && p[1] == '>') { k = TOK_RSHIFT; p += 2; }
+        else if (p[0] == '&' && p[1] == '&') { k = TOK_LAND; p += 2; }
+        else if (p[0] == '|' && p[1] == '|') { k = TOK_LOR; p += 2; }
+        else if (p[0] == '=' && p[1] == '=') { k = TOK_EQ; p += 2; }
+        else if (p[0] == '!' && p[1] == '=') { k = TOK_NE; p += 2; }
+        else if (p[0] == '<' && p[1] == '=') { k = TOK_LE; p += 2; }
+        else if (p[0] == '>' && p[1] == '=') { k = TOK_GE; p += 2; }
+        else if (p[0] == '+' && p[1] == '=') { k = TOK_ADD_ASSIGN; p += 2; }
+        else if (p[0] == '-' && p[1] == '=') { k = TOK_SUB_ASSIGN; p += 2; }
+        else if (p[0] == '*' && p[1] == '=') { k = TOK_MUL_ASSIGN; p += 2; }
+        else if (p[0] == '/' && p[1] == '=') { k = TOK_DIV_ASSIGN; p += 2; }
+        else if (p[0] == '%' && p[1] == '=') { k = TOK_MOD_ASSIGN; p += 2; }
+        else if (p[0] == '&' && p[1] == '=') { k = TOK_AND_ASSIGN; p += 2; }
+        else if (p[0] == '|' && p[1] == '=') { k = TOK_OR_ASSIGN; p += 2; }
+        else if (p[0] == '^' && p[1] == '=') { k = TOK_XOR_ASSIGN; p += 2; }
+        else {
+            switch (*p++) {
+                case '(': k = TOK_LPAREN; break;
+                case ')': k = TOK_RPAREN; break;
+                case '{': k = TOK_LBRACE; break;
+                case '}': k = TOK_RBRACE; break;
+                case '[': k = TOK_LBRACK; break;
+                case ']': k = TOK_RBRACK; break;
+                case ';': k = TOK_SEMI; break;
+                case ',': k = TOK_COMMA; break;
+                case '.': k = TOK_DOT; break;
+                case '?': k = TOK_QMARK; break;
+                case ':': k = TOK_COLON; break;
+                case '+': k = TOK_PLUS; break;
+                case '-': k = TOK_MINUS; break;
+                case '*': k = TOK_STAR; break;
+                case '/': k = TOK_SLASH; break;
+                case '%': k = TOK_PERCENT; break;
+                case '&': k = TOK_AMP; break;
+                case '|': k = TOK_PIPE; break;
+                case '^': k = TOK_CARET; break;
+                case '~': k = TOK_TILDE; break;
+                case '!': k = TOK_BANG; break;
+                case '<': k = TOK_LT; break;
+                case '>': k = TOK_GT; break;
+                case '=': k = TOK_ASSIGN; break;
+                default:
+                    mcc_die(filename, line, "unexpected character '%c'", start[0]);
+            }
+        }
+        cur = cur->next = new_tok(arena, k, start, (size_t)(p - start), filename, line);
+    }
+
+    cur->next = new_tok(arena, TOK_EOF, "", 0, filename, line);
+    return head.next;
+}

@@ -1,0 +1,8 @@
+build/
+*.o
+*.mo
+*.mexe
+*.bin
+*.img
+*.log
+.DS_Store
