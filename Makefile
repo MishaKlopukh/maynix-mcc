@@ -135,12 +135,11 @@ $(BUILD_DIR)/maynix64_test.img: selfhost tests/onchip_smoke.c $(BUILD_DIR)/mcc.l
 	$(MKDISK) -64 \
 		-s2 ../build/stage2_64.bin \
 		-k ../build/maynix64.bin \
-		-cc ../build/cc_native64.bin \
-		-as ../build/as_native64.bin \
-		-ld ../build/ld_native64.bin \
 		-b mcc=$(BUILD_DIR)/mcc64.mexe \
 		-b ld=../build/game_ld64.mexe \
 		-b sh=../build/game_sh64.mexe \
+		-b ls=../build/bin_ls64.mexe \
+		-b stat=../build/bin_stat64.mexe \
 		-f /src/onchip_smoke.c=tests/onchip_smoke.c \
 		-f /src/mcc.lst=$(BUILD_DIR)/mcc.lst \
 		-f /libc/string.c=../libc/string.c \
@@ -191,15 +190,14 @@ test-maynix64: $(BUILD_DIR)/maynix64_test.img
 
 MAYN_DIR = $(BUILD_DIR)/maynix
 MAYN_C_MODS = \
-	libc/string.c libc/syscalls.c \
-	kernel/kmem.c kernel/vmm.c kernel/res.c kernel/fs.c \
+	libc/string.c \
+	kernel/vmm.c kernel/res.c kernel/fs.c \
 	kernel/io.c kernel/proc.c kernel/syscall.c kernel/main.c \
-	drivers/dma.c drivers/math_hw.c drivers/fb.c drivers/smp.c \
-	toolchain/dis.c \
-	user/bins.c user/vi.c user/coreutils.c user/wm.c
-MAYN_GUI_APPS = flappy snake mines solitaire spider term calc edit files sysmon mde
+	drivers/dma.c drivers/math_hw.c drivers/fb.c drivers/smp.c
+MAYN_GUI_APPS = flappy snake mines solitaire spider term calc edit files sysmon mde wm
 MAYN_CLI_APPS = hello fib opt bank
 MAYN_ALL_APPS = $(MAYN_GUI_APPS) $(MAYN_CLI_APPS)
+MAYN_SYS_BINS = ls uname df cores smpbench hwbench preempt ps
 
 test-maynix: $(TARGET) selfhost
 	@set -e; \
@@ -213,8 +211,8 @@ test-maynix: $(TARGET) selfhost
 		OBJS64="$$OBJS64 $(MAYN_DIR)/obj64/$$b.mo"; \
 		OBJS32="$$OBJS32 $(MAYN_DIR)/obj32/$$b.mo"; \
 	done; \
-	$(MAYN_LD) -64 --org 0x40 --entry _start -s $(MAYN_DIR)/maynix64.sym -o $(MAYN_DIR)/maynix64.bin $$OBJS64; \
-	$(MAYN_LD) -32 --org 0x40 --entry _start -s $(MAYN_DIR)/maynix32.sym -o $(MAYN_DIR)/maynix32.bin $$OBJS32; \
+	$(MAYN_LD) -64 --org 0x0F00 --entry _start -s $(MAYN_DIR)/maynix64.sym -o $(MAYN_DIR)/maynix64.bin $$OBJS64; \
+	$(MAYN_LD) -32 --org 0x0F00 --entry _start -s $(MAYN_DIR)/maynix32.sym -o $(MAYN_DIR)/maynix32.bin $$OBJS32; \
 	./$(TARGET) -m64 -O2 -c -I../include/libc -I../include/maynix -o $(MAYN_DIR)/obj64/stage2.mo ../boot/stage2.c; \
 	$(MAYN_LD) -64 --org 0xF800 --entry _start -o $(MAYN_DIR)/stage2_64.bin $(CRT0_64) $(MAYN_DIR)/obj64/stage2.mo; \
 	./$(TARGET) -m32 -O2 -c -I../include/libc -I../include/maynix -o $(MAYN_DIR)/obj32/stage2.mo ../boot/stage2.c; \
@@ -225,12 +223,12 @@ test-maynix: $(TARGET) selfhost
 		$(MAYN_LD) -64 -f mexe --org 0x6000000000000 --entry _mexe_entry -o $(MAYN_DIR)/apps64/$$a.mexe $(MAYN_DIR)/apps64/$$a.mo; \
 		MK_BINS="$$MK_BINS -b $$a=$(MAYN_DIR)/apps64/$$a.mexe"; \
 	done; \
+	for b in $(MAYN_SYS_BINS); do \
+		MK_BINS="$$MK_BINS -b $$b=../build/bin_$${b}64.mexe"; \
+	done; \
 	$(MKDISK) -64 \
 		-s2 $(MAYN_DIR)/stage2_64.bin \
 		-k $(MAYN_DIR)/maynix64.bin \
-		-cc ../build/cc_native64.bin \
-		-as ../build/as_native64.bin \
-		-ld ../build/ld_native64.bin \
 		$$MK_BINS \
 		-o $(MAYN_DIR)/maynix64_mcc.img; \
 	cp $(MAYN_DIR)/maynix64_mcc.img $(MAYN_DIR)/maynix64_mcc_run.img; \
