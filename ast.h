@@ -18,6 +18,7 @@ typedef enum {
     TY_SHORT,
     TY_INT,
     TY_LONG,
+    TY_FLOAT,
     TY_PTR,
     TY_ARRAY,
     TY_STRUCT,
@@ -89,6 +90,7 @@ struct sym {
 
 typedef enum {
     ND_NUM,
+    ND_FLOAT,
     ND_STR,
     ND_VAR,
     ND_ADD, ND_SUB, ND_MUL, ND_DIV, ND_MOD,
@@ -147,8 +149,9 @@ struct node {
     node_t *body;
     node_t *next;
 
-    /* ND_NUM */
+    /* ND_NUM / ND_FLOAT */
     mcc_uword_t ival;
+    unsigned int fval;
 
     /* ND_STR / ND_ASM */
     const char *sval;
@@ -216,9 +219,11 @@ type_t *ty_char(int is_unsigned);
 type_t *ty_short(int is_unsigned);
 type_t *ty_int(int is_unsigned);
 type_t *ty_long(int is_unsigned);
+type_t *ty_float(void);
 type_t *ty_ptr(mcc_arena_t *a, type_t *base);
 type_t *ty_array(mcc_arena_t *a, type_t *base, int len);
 int ty_is_int(type_t *t);
+int ty_is_float(type_t *t);
 int ty_is_scalar(type_t *t);
 int ty_is_aggregate(type_t *t);
 

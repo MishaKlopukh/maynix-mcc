@@ -16,7 +16,8 @@ static void usage(void) {
         "  -m32, -m64          Target MAYN32 or MAYN64 (default: -m64)\n"
         "  -mdiv=soft|syscall|portal  Divide lowering mode\n"
         "  -mdma               Enable DMA engine macros (__MAYN_DMA__)\n"
-        "  -mfpu               Enable FPU engine macros (__MAYN_FPU__)\n"
+        "  -mfpu               Alias for -mfpu=portal (also defines __MAYN_FPU__)\n"
+        "  -mfpu=auto|portal|soft|syscall  Float lowering mode (default: auto)\n"
         "  -I<dir>             Add include search path\n"
         "  -D<name>[=val]      Define preprocessor macro\n"
         "  -Wall, -Wextra      Enable diagnostic warning sets\n"
@@ -85,8 +86,20 @@ int main(int argc, char **argv) {
             mcc_target.div_mode_explicit = 1;
         } else if (strcmp(arg, "-mdma") == 0) {
             mcc_target.has_dma = 1;
-        } else if (strcmp(arg, "-mfpu") == 0) {
+        } else if (strcmp(arg, "-mfpu") == 0 || strcmp(arg, "-mfpu=portal") == 0) {
             mcc_target.has_hw_fpu = 1;
+            mcc_target.fpu_mode = FPU_PORTAL;
+            mcc_target.fpu_mode_explicit = 1;
+        } else if (strcmp(arg, "-mfpu=auto") == 0) {
+            mcc_target.fpu_mode = FPU_AUTO;
+            mcc_target.fpu_mode_explicit = 1;
+        } else if (strcmp(arg, "-mfpu=soft") == 0 || strcmp(arg, "-mno-fpu") == 0) {
+            mcc_target.has_hw_fpu = 0;
+            mcc_target.fpu_mode = FPU_SOFT;
+            mcc_target.fpu_mode_explicit = 1;
+        } else if (strcmp(arg, "-mfpu=syscall") == 0) {
+            mcc_target.fpu_mode = FPU_SYSCALL;
+            mcc_target.fpu_mode_explicit = 1;
         } else if (strcmp(arg, "-o") == 0) {
             if (++i >= argc) usage();
             out_path = argv[i];

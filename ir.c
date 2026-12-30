@@ -25,7 +25,9 @@ typedef struct switch_ctx {
 
 typedef struct {
     mcc_arena_t *arena;
+    ir_prog_t *prog;
     ir_func_t *fn;
+    type_t *ret_ty;
     ir_bb_t *cur_bb;
     ir_bb_t *bb_tail;
 
@@ -275,11 +277,33 @@ static void lower_cond(lower_t *l, node_t *n, ir_bb_t *true_bb, ir_bb_t *false_b
     br->bb2 = false_bb;
 }
 
+static int coerce_vreg(lower_t *l, int v, type_t *src_ty, type_t *dst_ty) {
+    int sf = ty_is_float(src_ty);
+    int df = ty_is_float(dst_ty);
+    if (!sf && df) {
+        int d = new_vreg(l);
+        if (l->prog) l->prog->uses_float = 1;
+        emit_ir(l, IR_ITOF, d, v, -1);
+        return d;
+    }
+    if (sf && !df && ty_is_int(dst_ty)) {
+        int d = new_vreg(l);
+        if (l->prog) l->prog->uses_float = 1;
+        emit_ir(l, IR_FTOI, d, v, -1);
+        return d;
+    }
+    return v;
+}
+
 static int lower_expr(lower_t *l, node_t *n) {
     if (!n) return -1;
     switch (n->kind) {
         case ND_NUM:
             return emit_imm(l, (mcc_word_t)n->ival);
+
+        case ND_FLOAT:
+            if (l->prog) l->prog->uses_float = 1;
+            return emit_imm(l, (mcc_word_t)n->fval);
 
         case ND_STR: {
             int d = new_vreg(l);
@@ -347,6 +371,7 @@ static int lower_expr(lower_t *l, node_t *n) {
                 return dst_addr;
             }
             int rhs = lower_expr(l, n->rhs);
+            rhs = coerce_vreg(l, rhs, n->rhs->ty, n->lhs->ty);
             if (n->lhs->kind == ND_VAR && !n->lhs->sym->is_global && !n->lhs->sym->is_pinned &&
                 n->lhs->sym->id < l->max_syms && l->sym_vreg[n->lhs->sym->id] >= 0) {
                 emit_ir(l, IR_MOV, l->sym_vreg[n->lhs->sym->id], rhs, -1);
@@ -366,7 +391,15 @@ static int lower_expr(lower_t *l, node_t *n) {
             int step = (is_ptr && n->lhs->ty->base && n->lhs->ty->base->size > 1)
                        ? n->lhs->ty->base->size : 1;
             int is_u = (n->lhs->ty && n->lhs->ty->is_unsigned);
+            int is_f = ty_is_float(n->lhs->ty);
             ir_op_t op = binop_to_ir(n->assign_op, is_u);
+            if (is_f) {
+                if (l->prog) l->prog->uses_float = 1;
+                if (n->assign_op == ND_ADD) op = IR_FADD;
+                else if (n->assign_op == ND_SUB) op = IR_FSUB;
+                else if (n->assign_op == ND_MUL) op = IR_FMUL;
+                else if (n->assign_op == ND_DIV) op = IR_FDIV;
+            }
 
             if (n->lhs->kind == ND_VAR && !n->lhs->sym->is_global && !n->lhs->sym->is_pinned &&
                 n->lhs->sym->id < l->max_syms && l->sym_vreg[n->lhs->sym->id] >= 0) {
@@ -379,6 +412,7 @@ static int lower_expr(lower_t *l, node_t *n) {
                     rhs = sc;
                 }
                 int res = new_vreg(l);
+                if (is_f) rhs = coerce_vreg(l, rhs, n->rhs->ty, ty_float());
                 emit_ir(l, op, res, v, rhs);
                 emit_ir(l, IR_MOV, v, res, -1);
                 return res;
@@ -387,6 +421,7 @@ static int lower_expr(lower_t *l, node_t *n) {
             int cur = new_vreg(l);
             emit_ir(l, IR_LOAD, cur, addr, -1);
             int rhs = lower_expr(l, n->rhs);
+            if (is_f) rhs = coerce_vreg(l, rhs, n->rhs->ty, ty_float());
             if (is_ptr && (n->assign_op == ND_ADD || n->assign_op == ND_SUB) && step > 1) {
                 int sv = emit_imm(l, step);
                 int sc = new_vreg(l);
@@ -402,7 +437,12 @@ static int lower_expr(lower_t *l, node_t *n) {
         case ND_NEG: {
             int s = lower_expr(l, n->lhs);
             int d = new_vreg(l);
-            emit_ir(l, IR_NEG, d, s, -1);
+            if (ty_is_float(n->ty)) {
+                if (l->prog) l->prog->uses_float = 1;
+                emit_ir(l, IR_FNEG, d, s, -1);
+            } else {
+                emit_ir(l, IR_NEG, d, s, -1);
+            }
             return d;
         }
 
@@ -421,8 +461,10 @@ static int lower_expr(lower_t *l, node_t *n) {
             return d;
         }
 
-        case ND_CAST:
-            return lower_expr(l, n->lhs);
+        case ND_CAST: {
+            int s = lower_expr(l, n->lhs);
+            return coerce_vreg(l, s, n->lhs->ty, n->ty);
+        }
 
         case ND_COMMA:
             lower_expr(l, n->lhs);
@@ -466,6 +508,27 @@ static int lower_expr(lower_t *l, node_t *n) {
             }
 
             int d = new_vreg(l);
+            int is_f = ty_is_float(n->lhs->ty) || ty_is_float(n->rhs->ty);
+            if (is_f && (n->kind == ND_ADD || n->kind == ND_SUB || n->kind == ND_MUL || n->kind == ND_DIV ||
+                         n->kind == ND_EQ || n->kind == ND_NE || n->kind == ND_LT ||
+                         n->kind == ND_LE || n->kind == ND_GT || n->kind == ND_GE)) {
+                if (l->prog) l->prog->uses_float = 1;
+                s1 = coerce_vreg(l, s1, n->lhs->ty, ty_float());
+                s2 = coerce_vreg(l, s2, n->rhs->ty, ty_float());
+                ir_op_t fop = IR_FADD;
+                if (n->kind == ND_ADD) fop = IR_FADD;
+                else if (n->kind == ND_SUB) fop = IR_FSUB;
+                else if (n->kind == ND_MUL) fop = IR_FMUL;
+                else if (n->kind == ND_DIV) fop = IR_FDIV;
+                else if (n->kind == ND_EQ)  fop = IR_FCMP_EQ;
+                else if (n->kind == ND_NE)  fop = IR_FCMP_NE;
+                else if (n->kind == ND_LT)  fop = IR_FCMP_LT;
+                else if (n->kind == ND_LE)  fop = IR_FCMP_LE;
+                else if (n->kind == ND_GT)  { int tmp = s1; s1 = s2; s2 = tmp; fop = IR_FCMP_LT; }
+                else if (n->kind == ND_GE)  { int tmp = s1; s1 = s2; s2 = tmp; fop = IR_FCMP_LE; }
+                emit_ir(l, fop, d, s1, s2);
+                return d;
+            }
             int is_u = (n->kind == ND_LT || n->kind == ND_LE || n->kind == ND_GT || n->kind == ND_GE)
                        ? (n->lhs->ty && n->lhs->ty->is_unsigned)
                        : (n->ty && n->ty->is_unsigned);
@@ -634,6 +697,7 @@ static void lower_stmt(lower_t *l, node_t *n) {
 
         case ND_RETURN: {
             int v = n->lhs ? lower_expr(l, n->lhs) : -1;
+            if (n->lhs && l->ret_ty) v = coerce_vreg(l, v, n->lhs->ty, l->ret_ty);
             emit_ir(l, IR_RET, -1, v, -1);
             l->cur_bb = new_bb(l);
             break;
@@ -852,7 +916,9 @@ ir_prog_t *ir_lower_program(mcc_arena_t *arena, prog_t *prog) {
         lower_t l;
         memset(&l, 0, sizeof(l));
         l.arena = arena;
+        l.prog = ip;
         l.fn = ifn;
+        l.ret_ty = (fn->ty && fn->ty->ret_ty) ? fn->ty->ret_ty : ty_int(0);
 
         int max_id = 0;
         for (sym_t *s = fn->locals; s; s = s->next) {

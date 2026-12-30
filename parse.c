@@ -16,6 +16,7 @@ static type_t t_sint   = { .kind = TY_INT,   .size = 1, .align = 1, .is_unsigned
 static type_t t_uint   = { .kind = TY_INT,   .size = 1, .align = 1, .is_unsigned = 1 };
 static type_t t_slong  = { .kind = TY_LONG,  .size = 1, .align = 1, .is_unsigned = 0 };
 static type_t t_ulong  = { .kind = TY_LONG,  .size = 1, .align = 1, .is_unsigned = 1 };
+static type_t t_float  = { .kind = TY_FLOAT, .size = 1, .align = 1, .is_unsigned = 0 };
 
 type_t *ty_void(void) { return &t_void; }
 type_t *ty_bool(void) { return &t_bool; }
@@ -23,6 +24,7 @@ type_t *ty_char(int u) { return u ? &t_uchar : &t_schar; }
 type_t *ty_short(int u) { return u ? &t_ushort : &t_sshort; }
 type_t *ty_int(int u) { return u ? &t_uint : &t_sint; }
 type_t *ty_long(int u) { return u ? &t_ulong : &t_slong; }
+type_t *ty_float(void) { return &t_float; }
 
 type_t *ty_ptr(mcc_arena_t *a, type_t *base) {
     type_t *t = arena_alloc(a, sizeof(type_t));
@@ -50,9 +52,13 @@ int ty_is_int(type_t *t) {
            t->kind == TY_INT  || t->kind == TY_LONG || t->kind == TY_ENUM;
 }
 
+int ty_is_float(type_t *t) {
+    return t && t->kind == TY_FLOAT;
+}
+
 int ty_is_scalar(type_t *t) {
     if (!t) return 0;
-    return ty_is_int(t) || t->kind == TY_PTR;
+    return ty_is_int(t) || ty_is_float(t) || t->kind == TY_PTR;
 }
 
 int ty_is_aggregate(type_t *t) {
@@ -213,7 +219,8 @@ static node_t *parse_initializer(parser_t *p, type_t *ty);
 static int is_typename(parser_t *p) {
     switch (p->tok->kind) {
         case TOK_VOID: case TOK_CHAR: case TOK_SHORT: case TOK_INT:
-        case TOK_LONG: case TOK_SIGNED: case TOK_UNSIGNED: case TOK_BOOL:
+        case TOK_LONG: case TOK_FLOAT: case TOK_DOUBLE:
+        case TOK_SIGNED: case TOK_UNSIGNED: case TOK_BOOL:
         case TOK_CONST: case TOK_VOLATILE: case TOK_STATIC: case TOK_EXTERN:
         case TOK_INLINE: case TOK_REGISTER: case TOK_STRUCT: case TOK_UNION:
         case TOK_ENUM: case TOK_TYPEDEF:
@@ -381,7 +388,7 @@ static type_t *parse_enum(parser_t *p) {
 /* -------------------------------------------------------------------------- */
 static type_t *parse_declspec(parser_t *p, int *is_static, int *is_extern, int *is_typedef, int *is_inline) {
     int c_void = 0, c_bool = 0, c_char = 0, c_short = 0, c_int = 0, c_long = 0;
-    int c_signed = 0, c_unsigned = 0, c_other = 0;
+    int c_float = 0, c_signed = 0, c_unsigned = 0, c_other = 0;
     int is_const = 0, is_vol = 0;
     type_t *ty = ty_int(0);
 
@@ -425,6 +432,7 @@ static type_t *parse_declspec(parser_t *p, int *is_static, int *is_extern, int *
         else if (consume(p, TOK_SHORT)) c_short++;
         else if (consume(p, TOK_INT)) c_int++;
         else if (consume(p, TOK_LONG)) c_long++;
+        else if (consume(p, TOK_FLOAT) || consume(p, TOK_DOUBLE)) c_float++;
         else if (consume(p, TOK_SIGNED)) c_signed++;
         else if (consume(p, TOK_UNSIGNED)) c_unsigned++;
         else break;
@@ -432,6 +440,7 @@ static type_t *parse_declspec(parser_t *p, int *is_static, int *is_extern, int *
         int u = (c_unsigned > 0);
         if (c_void) ty = ty_void();
         else if (c_bool) ty = ty_bool();
+        else if (c_float) ty = ty_float();
         else if (c_char) ty = ty_char(u);
         else if (c_short) ty = ty_short(u);
         else if (c_long) ty = ty_long(u);
@@ -680,6 +689,14 @@ static node_t *parse_primary(parser_t *p) {
         node_t *n = new_node(p, ND_NUM, t);
         n->ival = t->ival;
         n->ty = t->is_long ? ty_long(t->is_unsigned) : ty_int(t->is_unsigned);
+        return n;
+    }
+    if (at(p, TOK_FLOAT_LIT)) {
+        p->tok = p->tok->next;
+        node_t *n = new_node(p, ND_FLOAT, t);
+        n->fval = t->fval;
+        n->ival = (mcc_uword_t)t->fval;
+        n->ty = ty_float();
         return n;
     }
     if (at(p, TOK_STR)) {

@@ -79,6 +79,13 @@ typedef enum {
     DIV_PORTAL = 2    /* Inline Portal 5 TILE_DIV hardware divider */
 } mcc_div_mode_t;
 
+typedef enum {
+    FPU_AUTO = 0,     /* Resource-aware: probe Portal 6 TILE_FPU at runtime, fallback to soft IEEE-754 */
+    FPU_PORTAL = 1,   /* Direct Portal 6 TILE_FPU hardware ops (emits MXR2 requirement) */
+    FPU_SOFT = 2,     /* Pure-integer IEEE-754 binary32 software emulation */
+    FPU_SYSCALL = 3   /* Kernel syscall fallback (uses soft helper trampoline when unimplemented) */
+} mcc_fpu_mode_t;
+
 typedef struct {
     mcc_arch_t arch;
     int word_size;         /* 1 word (MAYN is word-addressable) */
@@ -86,6 +93,8 @@ typedef struct {
     int has_hw_mul;        /* local zero-hop ALU_MUL */
     mcc_div_mode_t div_mode;
     int div_mode_explicit;
+    mcc_fpu_mode_t fpu_mode;
+    int fpu_mode_explicit;
     int has_hw_fpu;        /* Portal 6 TILE_FPU available */
     int has_dma;           /* Portal 4 TILE_DMA available */
     int has_shram;         /* Shared SRAM available */

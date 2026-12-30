@@ -21,6 +21,9 @@ typedef enum {
     IR_STORE_FP,    /* *(FP + imm) = src2 */
 
     IR_ADD, IR_SUB, IR_MUL, IR_DIV, IR_UDIV, IR_MOD, IR_UMOD,
+    IR_FADD, IR_FSUB, IR_FMUL, IR_FDIV, IR_FNEG,
+    IR_ITOF, IR_FTOI,
+    IR_FCMP_EQ, IR_FCMP_NE, IR_FCMP_LT, IR_FCMP_LE,
     IR_SHL, IR_SHR, IR_SAR,
     IR_AND, IR_OR, IR_XOR,
     IR_NEG, IR_NOT,
@@ -93,6 +96,7 @@ typedef struct {
     ir_func_t *funcs;
     global_var_t *globals;
     str_lit_t *strings;
+    int uses_float;
 } ir_prog_t;
 
 ir_prog_t *ir_lower_program(mcc_arena_t *arena, prog_t *prog);

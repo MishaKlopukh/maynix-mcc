@@ -92,6 +92,80 @@ static token_t *new_tok(mcc_arena_t *a, tok_kind_t kind, const char *text, size_
     return t;
 }
 
+/* Pure-integer decimal -> IEEE-754 binary32 converter (no host strtof needed) */
+static unsigned int parse_f32_bits(const char *s, int len) {
+#ifndef __MAYN__
+    char tmp[128];
+    int n = len < 127 ? len : 127;
+    memcpy(tmp, s, (size_t)n);
+    tmp[n] = '\0';
+    float f = (float)strtod(tmp, NULL);
+    unsigned int u = 0;
+    memcpy(&u, &f, 4);
+    return u;
+#else
+    /* Portable integer mantissa/exponent parser for native MAYN self-hosting */
+    unsigned int mant = 0;
+    int dec_exp = 0, seen_dot = 0, i = 0, sig = 0;
+    while (i < len) {
+        char c = s[i];
+        if (c == '.') { seen_dot = 1; i++; continue; }
+        if (c == 'e' || c == 'E' || c == 'f' || c == 'F') break;
+        if (c >= '0' && c <= '9') {
+            int d = c - '0';
+            if (sig < 8) {
+                mant = mant * 10u + (unsigned int)d;
+                if (mant > 0) sig++;
+                if (seen_dot) dec_exp--;
+            } else if (!seen_dot) {
+                dec_exp++;
+            }
+        }
+        i++;
+    }
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        int esign = 1, eval = 0;
+        if (i < len && s[i] == '-') { esign = -1; i++; }
+        else if (i < len && s[i] == '+') i++;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            eval = eval * 10 + (s[i++] - '0');
+        }
+        dec_exp += esign * eval;
+    }
+    if (mant == 0) return 0u;
+    int bin_exp = 0;
+    while (mant < 0x01000000u) { mant <<= 1; bin_exp--; }
+    while (mant >= 0x02000000u) { mant >>= 1; bin_exp++; }
+    while (dec_exp > 0) {
+        mant = ((mant >> 2) * 5u) + (((mant & 3u) * 5u) >> 2);
+        bin_exp += 3;
+        while (mant >= 0x02000000u) { mant >>= 1; bin_exp++; }
+        dec_exp--;
+    }
+    while (dec_exp < 0) {
+        unsigned int q = 0, rem = 0, k;
+        mant <<= 3; bin_exp -= 3;
+        if (mant >= 0x02000000u) { mant >>= 1; bin_exp++; }
+        for (k = 0; k < 25; k++) {
+            rem = (rem << 1) | ((mant >> (24 - k)) & 1u);
+            q <<= 1;
+            if (rem >= 10u) { rem -= 10u; q |= 1u; }
+        }
+        mant = q;
+        while (mant > 0 && mant < 0x01000000u) { mant <<= 1; bin_exp--; }
+        dec_exp++;
+    }
+    int exp_bias = bin_exp + 24 + 127 - 1;
+    if (exp_bias <= 0) return 0u;
+    if (exp_bias >= 255) return 0x7F800000u;
+    unsigned int frac = (mant + 1u) >> 1;
+    if (frac >= 0x01000000u) { frac >>= 1; exp_bias++; }
+    if (exp_bias >= 255) return 0x7F800000u;
+    return ((unsigned int)exp_bias << 23) | (frac & 0x007FFFFFu);
+#endif
+}
+
 token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename) {
     token_t head;
     memset(&head, 0, sizeof(head));
@@ -161,8 +235,32 @@ token_t *lex_tokenize(mcc_arena_t *arena, const char *src, const char *filename)
         }
 
         /* Numeric literal */
-        if (isdigit((unsigned char)*p)) {
+        if (isdigit((unsigned char)*p) || (p[0] == '.' && isdigit((unsigned char)p[1]))) {
             const char *start = p;
+            int is_hex = (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'));
+            int is_bin = (p[0] == '0' && (p[1] == 'b' || p[1] == 'B'));
+            if (!is_hex && !is_bin) {
+                const char *q = p;
+                int is_flt = 0;
+                while (isdigit((unsigned char)*q)) q++;
+                if (*q == '.') {
+                    is_flt = 1; q++;
+                    while (isdigit((unsigned char)*q)) q++;
+                }
+                if (*q == 'e' || *q == 'E') {
+                    is_flt = 1; q++;
+                    if (*q == '+' || *q == '-') q++;
+                    while (isdigit((unsigned char)*q)) q++;
+                }
+                if (is_flt) {
+                    if (*q == 'f' || *q == 'F' || *q == 'l' || *q == 'L') q++;
+                    token_t *t = new_tok(arena, TOK_FLOAT_LIT, start, (size_t)(q - start), cur_file, line, col);
+                    t->fval = parse_f32_bits(start, (int)(q - start));
+                    p = q;
+                    cur = cur->next = t;
+                    continue;
+                }
+            }
             mcc_uword_t val = 0;
             if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
                 p += 2;

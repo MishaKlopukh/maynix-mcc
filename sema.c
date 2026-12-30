@@ -129,6 +129,7 @@ static void mark_lvalue_base_written(node_t *lhs) {
 static type_t *usual_arith_conv(type_t *a, type_t *b) {
     if (!a) return b ? b : ty_int(0);
     if (!b) return a;
+    if (ty_is_float(a) || ty_is_float(b)) return ty_float();
     if (a->kind == TY_LONG || b->kind == TY_LONG) {
         int u = (a->kind == TY_LONG && a->is_unsigned) || (b->kind == TY_LONG && b->is_unsigned);
         return ty_long(u);
@@ -245,6 +246,10 @@ static void check_node(mcc_arena_t *a, sema_ctx_t *ctx, node_t *n, int is_rvalue
                 n->lhs = NULL;
             }
             if (!n->ty) n->ty = ty_int(0);
+            break;
+
+        case ND_FLOAT:
+            n->ty = ty_float();
             break;
 
         case ND_STR:

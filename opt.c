@@ -50,7 +50,10 @@ static int is_cse_op(ir_op_t op) {
         case IR_ADD: case IR_SUB: case IR_MUL:
         case IR_AND: case IR_OR: case IR_XOR:
         case IR_SHL: case IR_SHR: case IR_SAR:
-        case IR_NEG: case IR_NOT:
+        case IR_NEG: case IR_NOT: case IR_FNEG:
+        case IR_FADD: case IR_FSUB: case IR_FMUL: case IR_FDIV:
+        case IR_ITOF: case IR_FTOI:
+        case IR_FCMP_EQ: case IR_FCMP_NE: case IR_FCMP_LT: case IR_FCMP_LE:
         case IR_CMP_EQ: case IR_CMP_NE:
         case IR_CMP_LT: case IR_CMP_LE:
         case IR_CMP_ULT: case IR_CMP_ULE:
@@ -148,7 +151,11 @@ static int is_inline_eligible(ir_func_t *fn, int *inst_cnt_out) {
             if (in->op == IR_NOP) continue;
             if (in->op == IR_ASM || in->op == IR_CALL ||
                 in->op == IR_ADDR_LOCAL || in->op == IR_LOAD_FP || in->op == IR_STORE_FP ||
-                in->op == IR_DIV || in->op == IR_UDIV || in->op == IR_MOD || in->op == IR_UMOD) {
+                in->op == IR_DIV || in->op == IR_UDIV || in->op == IR_MOD || in->op == IR_UMOD ||
+                in->op == IR_FADD || in->op == IR_FSUB || in->op == IR_FMUL || in->op == IR_FDIV ||
+                in->op == IR_ITOF || in->op == IR_FTOI ||
+                in->op == IR_FCMP_EQ || in->op == IR_FCMP_NE ||
+                in->op == IR_FCMP_LT || in->op == IR_FCMP_LE) {
                 return 0;
             }
             cnt++;

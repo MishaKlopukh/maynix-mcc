@@ -10,6 +10,7 @@ typedef enum {
     TOK_EOF = 0,
     TOK_IDENT,
     TOK_NUM,
+    TOK_FLOAT_LIT,
     TOK_STR,
 
     /* Keywords */
@@ -45,6 +46,7 @@ typedef struct token {
     const char *text;
     size_t len;
     mcc_uword_t ival;
+    unsigned int fval; /* IEEE-754 binary32 bit pattern for TOK_FLOAT_LIT */
     int is_unsigned;
     int is_long;
     const char *file;

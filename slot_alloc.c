@@ -56,7 +56,11 @@ void slot_alloc_func(mcc_arena_t *arena, ir_func_t *fn) {
             if (in->op == IR_NOP) continue;
             if (in->op == IR_ASM) { has_asm = 1; has_ip_write = 1; }
             else if (in->op == IR_CALL || in->op == IR_DIV || in->op == IR_UDIV ||
-                     in->op == IR_MOD || in->op == IR_UMOD || in->op == IR_BR) {
+                     in->op == IR_MOD || in->op == IR_UMOD ||
+                     in->op == IR_FADD || in->op == IR_FSUB || in->op == IR_FMUL || in->op == IR_FDIV ||
+                     in->op == IR_ITOF || in->op == IR_FTOI ||
+                     in->op == IR_FCMP_EQ || in->op == IR_FCMP_NE ||
+                     in->op == IR_FCMP_LT || in->op == IR_FCMP_LE || in->op == IR_BR) {
                 has_ip_write = 1;
             } else if (in->op == IR_JMP) {
                 int elided = 0;
@@ -271,7 +275,11 @@ void slot_alloc_func(mcc_arena_t *arena, ir_func_t *fn) {
             cpos++;
             if (cpos >= npos) break;
             if (in->op == IR_CALL || in->op == IR_DIV || in->op == IR_UDIV ||
-                in->op == IR_MOD || in->op == IR_UMOD || in->op == IR_ASM ||
+                in->op == IR_MOD || in->op == IR_UMOD ||
+                in->op == IR_FADD || in->op == IR_FSUB || in->op == IR_FMUL || in->op == IR_FDIV ||
+                in->op == IR_ITOF || in->op == IR_FTOI ||
+                in->op == IR_FCMP_EQ || in->op == IR_FCMP_NE ||
+                in->op == IR_FCMP_LT || in->op == IR_FCMP_LE || in->op == IR_ASM ||
                 in->op == IR_BR) {
                 clob[cpos] |= 15; /* clobbers RP, RC, RB, RA */
             } else if (in->op == IR_JMP) {

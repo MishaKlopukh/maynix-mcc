@@ -49,12 +49,25 @@
 #define ALU_LT     0x001E
 #define ALU_LTU    0x001F
 
-/* Hardware Portal MMIO (Portal 5 = TILE_DIV 0x600) */
+/* Hardware Portal MMIO (Portal 5 = TILE_DIV 0x600, Portal 6 = TILE_FPU 0x700) */
 #define MMIO_PORTAL_IDX  0x000E
 #define MMIO_PORTAL_CFG  0x000F
 #define PORTAL_DIV       5
 #define TILE_DIV         0x0600
 #define DIV_PORTAL_BASE  (0x0E00 + PORTAL_DIV * 32)
+#define PORTAL_FPU       6
+#define TILE_FPU         0x0700
+#define FPU_PORTAL_BASE  (0x0E00 + PORTAL_FPU * 32)
+#define FPU_OP_A         0x00
+#define FPU_OP_B         0x01
+#define FPU_OP_FADD      0x04
+#define FPU_OP_FSUB      0x05
+#define FPU_OP_FMUL      0x06
+#define FPU_OP_FDIV      0x07
+#define FPU_OP_ITOF      0x08
+#define FPU_OP_FTOI      0x09
+#define FPU_OP_FEQ       0x0A
+#define FPU_OP_FLT       0x0B
 
 /* Timer & UART MMIO */
 #define TIMER_CYCLES 0x0020
@@ -122,6 +135,7 @@ typedef struct {
     int         sym_buckets[256];
 
     int         used_div;
+    int         used_fpu;
     int         asm_lbl_seq;
 } cg_t;
 
@@ -605,6 +619,78 @@ static void emit_div_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int is_mod,
     tag_last_temp(cg, fn, in->dst, d_rs, d_off);
 }
 
+static void emit_fpu_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int use_fp, int save_rp) {
+    int base_rs = use_fp ? RS_FP : RS_SP;
+    int s1_srs = 0, s1_lit = 0; mcc_word_t s1_val = 0;
+    int s2_srs = 0, s2_lit = 0; mcc_word_t s2_val = 0;
+    int has_s2 = (in->op != IR_FNEG && in->op != IR_ITOF && in->op != IR_FTOI);
+    vreg_src(fn, in->src1, use_fp, save_rp, &s1_srs, &s1_lit, &s1_val);
+    if (has_s2) vreg_src(fn, in->src2, use_fp, save_rp, &s2_srs, &s2_lit, &s2_val);
+    int d_rs = base_rs;
+    mcc_word_t d_off = 0;
+    vreg_dst(fn, in->dst, use_fp, save_rp, &d_rs, &d_off);
+
+    if (in->op == IR_FNEG) {
+        emit_alu(cg, ALU_XOR, s1_srs, s1_lit, s1_val, RS_NONE, 0, (mcc_word_t)0x80000000U, d_rs, d_off);
+        tag_last_temp(cg, fn, in->dst, d_rs, d_off);
+        return;
+    }
+
+    int reg_off = FPU_OP_FADD;
+    const char *rt_fn = "__rt_fadd";
+    switch (in->op) {
+        case IR_FADD:    reg_off = FPU_OP_FADD; rt_fn = "__rt_fadd"; break;
+        case IR_FSUB:    reg_off = FPU_OP_FSUB; rt_fn = "__rt_fsub"; break;
+        case IR_FMUL:    reg_off = FPU_OP_FMUL; rt_fn = "__rt_fmul"; break;
+        case IR_FDIV:    reg_off = FPU_OP_FDIV; rt_fn = "__rt_fdiv"; break;
+        case IR_ITOF:    reg_off = FPU_OP_ITOF; rt_fn = "__rt_itof"; break;
+        case IR_FTOI:    reg_off = FPU_OP_FTOI; rt_fn = "__rt_ftoi"; break;
+        case IR_FCMP_EQ: reg_off = FPU_OP_FEQ;  rt_fn = "__rt_feq";  break;
+        case IR_FCMP_NE: reg_off = FPU_OP_FEQ;  rt_fn = "__rt_feq";  break;
+        case IR_FCMP_LT: reg_off = FPU_OP_FLT;  rt_fn = "__rt_flt";  break;
+        case IR_FCMP_LE: reg_off = FPU_OP_FLT;  rt_fn = "__rt_fle";  break;
+        default: break;
+    }
+
+    cg->used_fpu = 1;
+
+    if (mcc_target.fpu_mode == FPU_PORTAL) {
+        mcc_word_t pcfg = ((mcc_word_t)1 << 31) | ((mcc_word_t)TILE_FPU << 16);
+        emit_move(cg, RS_NONE, MMIO_PORTAL_IDX, RS_NONE, 0, PORTAL_FPU);
+        emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, pcfg);
+        emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_A, s1_srs, s1_lit, s1_val);
+        if (has_s2) emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_B, s2_srs, s2_lit, s2_val);
+        if (in->op == IR_FCMP_NE) {
+            emit_move(cg, RS_NONE, REG_RA, RS_NONE, 1, FPU_PORTAL_BASE + FPU_OP_FEQ);
+            emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, d_rs, d_off);
+        } else if (in->op == IR_FCMP_LE) {
+            emit_move(cg, RS_NONE, REG_RA, RS_NONE, 1, FPU_PORTAL_BASE + FPU_OP_FLT);
+            emit_move(cg, RS_NONE, REG_RB, RS_NONE, 1, FPU_PORTAL_BASE + FPU_OP_FEQ);
+            emit_alu(cg, ALU_OR, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, d_rs, d_off);
+        } else {
+            emit_move(cg, d_rs, d_off, RS_NONE, 1, FPU_PORTAL_BASE + reg_off);
+        }
+        emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
+        tag_last_temp(cg, fn, in->dst, d_rs, d_off);
+        return;
+    }
+
+    /* FPU_AUTO / FPU_SOFT / FPU_SYSCALL: call runtime helper */
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
+    if (!use_fp && s1_srs == RS_SP) s1_val += 2;
+    if (!use_fp && s2_srs == RS_SP) s2_val += 2;
+    emit_move(cg, RS_SP, 1, s1_srs, s1_lit, s1_val);
+    emit_move(cg, RS_SP, 0, has_s2 ? s2_srs : RS_NONE, has_s2 ? s2_lit : 0, has_s2 ? s2_val : 0);
+    emit_call(cg, rt_fn);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 2);
+    if (in->op == IR_FCMP_NE) {
+        emit_alu(cg, ALU_EQ, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, d_rs, d_off);
+    } else {
+        emit_move(cg, d_rs, d_off, RS_NONE, 1, REG_RA);
+    }
+    tag_last_temp(cg, fn, in->dst, d_rs, d_off);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Function IR Lowering to MAYN Machine Instructions                          */
 /* -------------------------------------------------------------------------- */
@@ -800,6 +886,20 @@ static void emit_func(cg_t *cg, ir_func_t *fn) {
                 case IR_MOD:
                 case IR_UMOD:
                     emit_div_op(cg, fn, in, 1, use_fp, save_rp);
+                    break;
+
+                case IR_FADD:
+                case IR_FSUB:
+                case IR_FMUL:
+                case IR_FDIV:
+                case IR_FNEG:
+                case IR_ITOF:
+                case IR_FTOI:
+                case IR_FCMP_EQ:
+                case IR_FCMP_NE:
+                case IR_FCMP_LT:
+                case IR_FCMP_LE:
+                    emit_fpu_op(cg, fn, in, use_fp, save_rp);
                     break;
 
                 case IR_NEG:
@@ -1473,6 +1573,511 @@ static void emit_mexe_runtime_trampolines(cg_t *cg, int need_div) {
     }
 }
 
+static void fpu_jmp(cg_t *cg, const char *lbl) {
+    emit_move_ex(cg, RS_NONE, REG_IP, NULL, RS_NONE, 0, 0, lbl, 0);
+}
+
+static void fpu_br(cg_t *cg, int cond_srs, int cond_lit, mcc_word_t cond_val,
+                   const char *t_lbl, const char *f_lbl) {
+    emit_move(cg, RS_NONE, REG_RC, cond_srs, cond_lit, cond_val);
+    emit_move_ex(cg, RS_NONE, REG_RA, NULL, RS_NONE, 0, 0, t_lbl, 0);
+    emit_move_ex(cg, RS_NONE, REG_RB, NULL, RS_NONE, 0, 0, f_lbl, 0);
+    emit_move(cg, RS_NONE, REG_IP, RS_NONE, 1, REG_SW);
+}
+
+/* Emit resource-aware System Control FPU discovery prefix inside __rt_f* (a=[SP+2], b=[SP+1]).
+ * Scans Tile 0x380 ("MSYS") resource descriptors via Portal 6 so it never touches an unmapped
+ * TILE_FPU (0x700) on FPU-less SoCs. On hit, maps Portal 6 -> 0x700, runs op, returns in RA.
+ * On miss, unmaps Portal 6 and falls through to pure-integer IEEE-754 SW fallback. */
+static void fpu_emit_auto_probe(cg_t *cg, const char *name, int op_reg, int has_b, int is_fle) {
+    char hw_lbl[64], sw_lbl[64], scan_lbl[64], loop_lbl[64], next_lbl[64], found_lbl[64];
+    mcc_word_t sys_cfg = ((mcc_word_t)1 << 31) | ((mcc_word_t)0x380 << 16);
+    mcc_word_t fpu_cfg = ((mcc_word_t)1 << 31) | ((mcc_word_t)TILE_FPU << 16);
+    mcc_fmt(hw_lbl,    64, ".L_%s_hw",    name);
+    mcc_fmt(sw_lbl,    64, ".L_%s_sw",    name);
+    mcc_fmt(scan_lbl,  64, ".L_%s_scan",  name);
+    mcc_fmt(loop_lbl,  64, ".L_%s_loop",  name);
+    mcc_fmt(next_lbl,  64, ".L_%s_next",  name);
+    mcc_fmt(found_lbl, 64, ".L_%s_found", name);
+
+    /* Save 2 scratch words: [SP+1]=count, [SP+0]=index; caller args shift to [SP+4]=a, [SP+3]=b */
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
+    emit_move(cg, RS_NONE, MMIO_PORTAL_IDX, RS_NONE, 0, PORTAL_FPU);
+    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, sys_cfg);
+    emit_alu(cg, ALU_EQ, RS_NONE, 1, FPU_PORTAL_BASE + 0,
+             RS_NONE, 0, (mcc_word_t)0x4D535953U, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, scan_lbl, sw_lbl);
+
+    emit_label(cg, scan_lbl, 0);
+    emit_move(cg, RS_SP, 1, RS_NONE, 1, FPU_PORTAL_BASE + 3); /* SYS_RESOURCE_COUNT */
+    emit_move(cg, RS_SP, 0, RS_NONE, 0, 0);
+
+    emit_label(cg, loop_lbl, 0);
+    emit_alu(cg, ALU_LT, RS_SP, 1, 0, RS_SP, 1, 1, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, next_lbl, sw_lbl);
+
+    emit_label(cg, next_lbl, 0);
+    /* base = 0x1000 + index * 8 */
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 0, RS_NONE, 0, 3, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_ADD, RS_NONE, 1, REG_RA, RS_NONE, 0, 0x1000, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 0, sys_cfg, RS_NONE, REG_RA);
+    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 1, REG_RA);
+    emit_alu(cg, ALU_EQ, RS_NONE, 1, FPU_PORTAL_BASE + 0, RS_NONE, 0, 0x0008, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 0, RS_NONE, 0, 1, RS_SP, 0);
+    fpu_br(cg, RS_NONE, 1, REG_RC, found_lbl, loop_lbl);
+
+    emit_label(cg, found_lbl, 0);
+    emit_alu(cg, ALU_EQ, RS_NONE, 1, FPU_PORTAL_BASE + 2, RS_NONE, 0, TILE_FPU, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, hw_lbl, loop_lbl);
+
+    emit_label(cg, hw_lbl, 0);
+    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, fpu_cfg);
+    emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_A, RS_SP, 1, 4);
+    if (has_b) emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_B, RS_SP, 1, 3);
+    if (is_fle) {
+        emit_move(cg, RS_NONE, REG_RA, RS_NONE, 1, FPU_PORTAL_BASE + FPU_OP_FLT);
+        emit_move(cg, RS_NONE, REG_RB, RS_NONE, 1, FPU_PORTAL_BASE + FPU_OP_FEQ);
+        emit_alu(cg, ALU_OR, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    } else {
+        emit_move(cg, RS_NONE, REG_RA, RS_NONE, 1, FPU_PORTAL_BASE + op_reg);
+    }
+    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 2);
+    emit_pop(cg, RS_NONE, REG_RP);
+    emit_ret(cg);
+
+    emit_label(cg, sw_lbl, 0);
+    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 2);
+}
+
+/* Helper to emit a 1-word register-saving return from __rt_f* SW bodies */
+static void fpu_sw_ret(cg_t *cg, int nframe) {
+    if (nframe > 0) emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, nframe);
+    emit_pop(cg, RS_NONE, REG_RP);
+    emit_ret(cg);
+}
+
+/* Emit pure-integer IEEE-754 binary32 software helpers (mask to 32 bits for MAYN64 safety).
+ * Frame convention on entry after PUSH RP: a=[SP+2], b=[SP+1], saved_RP=[SP+0]. */
+static void emit_rt_fpu_helpers(cg_t *cg, int is_auto) {
+    const mcc_word_t M32   = (mcc_word_t)0xFFFFFFFFU;
+    const mcc_word_t SBIT  = (mcc_word_t)0x80000000U;
+    const mcc_word_t ABS_M = (mcc_word_t)0x7FFFFFFFU;
+    const mcc_word_t IMP   = (mcc_word_t)0x00800000U;
+    const mcc_word_t FRACM = (mcc_word_t)0x007FFFFFU;
+
+    /* ---- __rt_feq(a, b) ---- */
+    emit_label(cg, "__rt_feq", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "feq", FPU_OP_FEQ, 1, 0);
+    /* Mask both to 32 bits; if (a|b)&0x7FFFFFFF == 0 return 1 (-0.0 == +0.0) */
+    emit_alu(cg, ALU_AND, RS_SP, 1, 2, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 1, RS_NONE, 0, M32, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RC, RS_NONE, 0, ABS_M, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_feq_nz", ".L_feq_true");
+    emit_label(cg, ".L_feq_nz", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 2, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 1, RS_NONE, 0, M32, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_EQ,  RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 0);
+    emit_label(cg, ".L_feq_true", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 1);
+    fpu_sw_ret(cg, 0);
+
+    /* ---- __rt_flt(a, b) ---- */
+    /* Convert sign-magnitude f32 to ordered unsigned key: if sign, ~x; else x ^ 0x80000000 */
+    emit_label(cg, "__rt_flt", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "flt", FPU_OP_FLT, 1, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
+    /* If both zero (ignoring sign), return 0 */
+    emit_alu(cg, ALU_AND, RS_SP, 1, 4, RS_NONE, 0, ABS_M, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 3, RS_NONE, 0, ABS_M, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_flt_nz", ".L_flt_z");
+    emit_label(cg, ".L_flt_z", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 0);
+    fpu_sw_ret(cg, 2);
+    emit_label(cg, ".L_flt_nz", 0);
+    /* key(a) -> [SP+1] */
+    emit_alu(cg, ALU_AND, RS_SP, 1, 4, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_flt_aneg", ".L_flt_apos");
+    emit_label(cg, ".L_flt_aneg", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 4, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_XOR, RS_NONE, 1, REG_RA, RS_NONE, 0, M32, RS_SP, 1);
+    fpu_jmp(cg, ".L_flt_b");
+    emit_label(cg, ".L_flt_apos", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 4, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_XOR, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_SP, 1);
+    emit_label(cg, ".L_flt_b", 0);
+    /* key(b) -> [SP+0] */
+    emit_alu(cg, ALU_AND, RS_SP, 1, 3, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_flt_bneg", ".L_flt_bpos");
+    emit_label(cg, ".L_flt_bneg", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 3, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_XOR, RS_NONE, 1, REG_RA, RS_NONE, 0, M32, RS_SP, 0);
+    fpu_jmp(cg, ".L_flt_cmp");
+    emit_label(cg, ".L_flt_bpos", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 3, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_XOR, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_SP, 0);
+    emit_label(cg, ".L_flt_cmp", 0);
+    emit_alu(cg, ALU_LTU, RS_SP, 1, 1, RS_SP, 1, 0, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 2);
+
+    /* ---- __rt_fle(a, b) ---- */
+    emit_label(cg, "__rt_fle", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "fle", FPU_OP_FLT, 1, 1);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
+    emit_move(cg, RS_SP, 1, RS_SP, 1, 4);
+    emit_move(cg, RS_SP, 0, RS_SP, 1, 3);
+    emit_call(cg, "__rt_flt");
+    fpu_br(cg, RS_NONE, 1, REG_RA, ".L_fle_yes", ".L_fle_eq");
+    emit_label(cg, ".L_fle_yes", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 1);
+    fpu_sw_ret(cg, 2);
+    emit_label(cg, ".L_fle_eq", 0);
+    emit_call(cg, "__rt_feq");
+    fpu_sw_ret(cg, 2);
+
+    /* ---- __rt_itof(int32 a) ---- */
+    /* Local frame (3 words): [SP+2]=sign, [SP+1]=mag, [SP+0]=exp */
+    emit_label(cg, "__rt_itof", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "itof", FPU_OP_ITOF, 0, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -3);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 5, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    fpu_br(cg, RS_NONE, 1, REG_RA, ".L_itof_nz", ".L_itof_z");
+    emit_label(cg, ".L_itof_z", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 0);
+    fpu_sw_ret(cg, 3);
+    emit_label(cg, ".L_itof_nz", 0);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_SP, 2);
+    fpu_br(cg, RS_SP, 1, 2, ".L_itof_neg", ".L_itof_pos");
+    emit_label(cg, ".L_itof_neg", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 5, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_SUB, RS_NONE, 0, 0, RS_NONE, 1, REG_RA, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, M32, RS_SP, 1);
+    fpu_jmp(cg, ".L_itof_norm");
+    emit_label(cg, ".L_itof_pos", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 5, RS_NONE, 0, M32, RS_SP, 1);
+    emit_label(cg, ".L_itof_norm", 0);
+    emit_move(cg, RS_SP, 0, RS_NONE, 0, 150); /* 127 + 23 */
+    emit_label(cg, ".L_itof_shl", 0);
+    emit_alu(cg, ALU_LTU, RS_SP, 1, 1, RS_NONE, 0, IMP, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_itof_shl_step", ".L_itof_shr");
+    emit_label(cg, ".L_itof_shl_step", 0);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 1, RS_NONE, 0, 1, RS_SP, 1);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 0, RS_NONE, 0, 1, RS_SP, 0);
+    fpu_jmp(cg, ".L_itof_shl");
+    emit_label(cg, ".L_itof_shr", 0);
+    emit_alu(cg, ALU_LTU, RS_NONE, 0, (mcc_word_t)0x00FFFFFFU, RS_SP, 1, 1, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_itof_shr_step", ".L_itof_pack");
+    emit_label(cg, ".L_itof_shr_step", 0);
+    emit_alu(cg, ALU_SHR, RS_SP, 1, 1, RS_NONE, 0, 1, RS_SP, 1);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 0, RS_NONE, 0, 1, RS_SP, 0);
+    fpu_jmp(cg, ".L_itof_shr");
+    emit_label(cg, ".L_itof_pack", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 1, RS_NONE, 0, FRACM, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 0, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_SP, 1, 2, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 3);
+
+    /* ---- __rt_ftoi(float a) ---- */
+    /* Local frame (3 words): [SP+2]=sign, [SP+1]=exp, [SP+0]=mant */
+    emit_label(cg, "__rt_ftoi", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "ftoi", FPU_OP_FTOI, 0, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -3);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 5, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_SP, 2);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RA, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RB, RS_NONE, 0, 0xFF, RS_SP, 1);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, FRACM, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 0, IMP, RS_SP, 0);
+    /* exp < 127 => 0 */
+    emit_alu(cg, ALU_LT, RS_SP, 1, 1, RS_NONE, 0, 127, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_ftoi_zero", ".L_ftoi_ok");
+    emit_label(cg, ".L_ftoi_zero", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 0);
+    fpu_sw_ret(cg, 3);
+    emit_label(cg, ".L_ftoi_ok", 0);
+    /* e = exp - 127 -> [SP+1] */
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 1, RS_NONE, 0, 127, RS_SP, 1);
+    /* if e >= 23: mant <<= (e - 23); else mant >>= (23 - e) */
+    emit_alu(cg, ALU_LT, RS_SP, 1, 1, RS_NONE, 0, 23, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_ftoi_shr", ".L_ftoi_shl");
+    emit_label(cg, ".L_ftoi_shr", 0);
+    emit_alu(cg, ALU_SUB, RS_NONE, 0, 23, RS_SP, 1, 1, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_SHR, RS_SP, 1, 0, RS_NONE, 1, REG_RB, RS_SP, 0);
+    fpu_jmp(cg, ".L_ftoi_sgn");
+    emit_label(cg, ".L_ftoi_shl", 0);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 1, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 0, RS_NONE, 1, REG_RB, RS_SP, 0);
+    emit_label(cg, ".L_ftoi_sgn", 0);
+    fpu_br(cg, RS_SP, 1, 2, ".L_ftoi_neg", ".L_ftoi_done");
+    emit_label(cg, ".L_ftoi_neg", 0);
+    emit_alu(cg, ALU_SUB, RS_NONE, 0, 0, RS_SP, 1, 0, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 3);
+    emit_label(cg, ".L_ftoi_done", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_SP, 1, 0);
+    fpu_sw_ret(cg, 3);
+
+    /* ---- __rt_fsub(a, b) = __rt_fadd(a, b ^ 0x80000000) ---- */
+    emit_label(cg, "__rt_fsub", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "fsub", FPU_OP_FSUB, 1, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
+    emit_move(cg, RS_SP, 1, RS_SP, 1, 4);
+    emit_alu(cg, ALU_XOR, RS_SP, 1, 3, RS_NONE, 0, SBIT, RS_SP, 0);
+    emit_call(cg, "__rt_fadd");
+    fpu_sw_ret(cg, 2);
+
+    /* ---- __rt_fadd(a, b) ---- */
+    /* Local frame (7 words):
+     *   [SP+6]=sa, [SP+5]=ea, [SP+4]=ma, [SP+3]=sb, [SP+2]=eb, [SP+1]=mb, [SP+0]=tmp
+     *   caller args at [SP+9]=a, [SP+8]=b */
+    emit_label(cg, "__rt_fadd", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "fadd", FPU_OP_FADD, 1, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -7);
+    /* Unpack a */
+    emit_alu(cg, ALU_AND, RS_SP, 1, 9, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_SP, 6);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RA, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RB, RS_NONE, 0, 0xFF, RS_SP, 5);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, FRACM, RS_SP, 4);
+    fpu_br(cg, RS_SP, 1, 5, ".L_fa_ma", ".L_fa_unpack_b");
+    emit_label(cg, ".L_fa_ma", 0);
+    emit_alu(cg, ALU_OR, RS_SP, 1, 4, RS_NONE, 0, IMP, RS_SP, 4);
+    /* Unpack b */
+    emit_label(cg, ".L_fa_unpack_b", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 8, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_SP, 3);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RA, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RB, RS_NONE, 0, 0xFF, RS_SP, 2);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, FRACM, RS_SP, 1);
+    fpu_br(cg, RS_SP, 1, 2, ".L_fa_mb", ".L_fa_chkz");
+    emit_label(cg, ".L_fa_mb", 0);
+    emit_alu(cg, ALU_OR, RS_SP, 1, 1, RS_NONE, 0, IMP, RS_SP, 1);
+    emit_label(cg, ".L_fa_chkz", 0);
+    /* If a == 0 return b; if b == 0 return a */
+    fpu_br(cg, RS_SP, 1, 5, ".L_fa_nz_a", ".L_fa_ret_b");
+    emit_label(cg, ".L_fa_ret_b", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 8, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 7);
+    emit_label(cg, ".L_fa_nz_a", 0);
+    fpu_br(cg, RS_SP, 1, 2, ".L_fa_align", ".L_fa_ret_a");
+    emit_label(cg, ".L_fa_ret_a", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 9, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 7);
+    /* Align smaller exp to larger exp (shift up by 0, keep guard at 3 bits via <<3) */
+    emit_label(cg, ".L_fa_align", 0);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 4, RS_NONE, 0, 3, RS_SP, 4);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 1, RS_NONE, 0, 3, RS_SP, 1);
+    emit_alu(cg, ALU_LT, RS_SP, 1, 5, RS_SP, 1, 2, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fa_swap", ".L_fa_no_swap");
+    emit_label(cg, ".L_fa_swap", 0);
+    emit_move(cg, RS_SP, 0, RS_SP, 1, 6); emit_move(cg, RS_SP, 6, RS_SP, 1, 3); emit_move(cg, RS_SP, 3, RS_SP, 1, 0);
+    emit_move(cg, RS_SP, 0, RS_SP, 1, 5); emit_move(cg, RS_SP, 5, RS_SP, 1, 2); emit_move(cg, RS_SP, 2, RS_SP, 1, 0);
+    emit_move(cg, RS_SP, 0, RS_SP, 1, 4); emit_move(cg, RS_SP, 4, RS_SP, 1, 1); emit_move(cg, RS_SP, 1, RS_SP, 1, 0);
+    emit_label(cg, ".L_fa_no_swap", 0);
+    /* diff = ea - eb -> [SP+0] (saved across fpu_br!) */
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 5, RS_SP, 1, 2, RS_SP, 0);
+    emit_alu(cg, ALU_LT, RS_SP, 1, 0, RS_NONE, 0, 31, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fa_sh", ".L_fa_zero_b");
+    emit_label(cg, ".L_fa_zero_b", 0);
+    emit_move(cg, RS_SP, 1, RS_NONE, 0, 0);
+    fpu_jmp(cg, ".L_fa_op");
+    emit_label(cg, ".L_fa_sh", 0);
+    emit_alu(cg, ALU_SHR, RS_SP, 1, 1, RS_SP, 1, 0, RS_SP, 1);
+    emit_label(cg, ".L_fa_op", 0);
+    /* Same sign? */
+    emit_alu(cg, ALU_XOR, RS_SP, 1, 6, RS_SP, 1, 3, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fa_diff", ".L_fa_same");
+    emit_label(cg, ".L_fa_same", 0);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 4, RS_SP, 1, 1, RS_SP, 4);
+    fpu_jmp(cg, ".L_fa_norm");
+    emit_label(cg, ".L_fa_diff", 0);
+    emit_alu(cg, ALU_LTU, RS_SP, 1, 4, RS_SP, 1, 1, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fa_sub_ba", ".L_fa_sub_ab");
+    emit_label(cg, ".L_fa_sub_ab", 0);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 4, RS_SP, 1, 1, RS_SP, 4);
+    fpu_jmp(cg, ".L_fa_norm");
+    emit_label(cg, ".L_fa_sub_ba", 0);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 1, RS_SP, 1, 4, RS_SP, 4);
+    emit_move(cg, RS_SP, 6, RS_SP, 1, 3);
+    /* Normalize [SP+4] to bit 26 (0x04000000 = IMP << 3) */
+    emit_label(cg, ".L_fa_norm", 0);
+    fpu_br(cg, RS_SP, 1, 4, ".L_fa_nz", ".L_fa_z");
+    emit_label(cg, ".L_fa_z", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 0);
+    fpu_sw_ret(cg, 7);
+    emit_label(cg, ".L_fa_nz", 0);
+    emit_label(cg, ".L_fa_shr", 0);
+    emit_alu(cg, ALU_LTU, RS_NONE, 0, (mcc_word_t)0x07FFFFFFU, RS_SP, 1, 4, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fa_shr_s", ".L_fa_shl");
+    emit_label(cg, ".L_fa_shr_s", 0);
+    emit_alu(cg, ALU_SHR, RS_SP, 1, 4, RS_NONE, 0, 1, RS_SP, 4);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 5, RS_NONE, 0, 1, RS_SP, 5);
+    fpu_jmp(cg, ".L_fa_shr");
+    emit_label(cg, ".L_fa_shl", 0);
+    emit_alu(cg, ALU_LTU, RS_SP, 1, 4, RS_NONE, 0, (mcc_word_t)0x04000000U, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fa_shl_s", ".L_fa_pack");
+    emit_label(cg, ".L_fa_shl_s", 0);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 4, RS_NONE, 0, 1, RS_SP, 4);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 5, RS_NONE, 0, 1, RS_SP, 5);
+    fpu_jmp(cg, ".L_fa_shl");
+    emit_label(cg, ".L_fa_pack", 0);
+    /* Round guard bits and shift right 3 */
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 4, RS_NONE, 0, 4, RS_SP, 4);
+    emit_alu(cg, ALU_SHR, RS_SP, 1, 4, RS_NONE, 0, 3, RS_SP, 4);
+    emit_alu(cg, ALU_LTU, RS_NONE, 0, (mcc_word_t)0x00FFFFFFU, RS_SP, 1, 4, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fa_rnd_ov", ".L_fa_emit");
+    emit_label(cg, ".L_fa_rnd_ov", 0);
+    emit_alu(cg, ALU_SHR, RS_SP, 1, 4, RS_NONE, 0, 1, RS_SP, 4);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 5, RS_NONE, 0, 1, RS_SP, 5);
+    emit_label(cg, ".L_fa_emit", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 4, RS_NONE, 0, FRACM, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 5, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_SP, 1, 6, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 7);
+
+    /* ---- __rt_fmul(a, b) ---- */
+    /* Uses 12-bit split (ah*bh, ah*bl + al*bh) so it never overflows 32-bit ALU_MUL!
+     * Frame (7 words): [SP+6]=sgn, [SP+5]=exp, [SP+4]=ah, [SP+3]=al, [SP+2]=bh, [SP+1]=bl, [SP+0]=p
+     * caller args at [SP+9]=a, [SP+8]=b */
+    emit_label(cg, "__rt_fmul", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "fmul", FPU_OP_FMUL, 1, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -7);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 9, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 8, RS_NONE, 0, M32, RS_NONE, REG_RB);
+    /* sign = (a^b) & 0x80000000 */
+    emit_alu(cg, ALU_XOR, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RC, RS_NONE, 0, SBIT, RS_SP, 6);
+    /* exp_a -> [SP+5], exp_b -> [SP+0] */
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RA, RS_NONE, 0, 23, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RC, RS_NONE, 0, 0xFF, RS_SP, 5);
+    fpu_br(cg, RS_SP, 1, 5, ".L_fm_eb", ".L_fm_z");
+    emit_label(cg, ".L_fm_eb", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 8, RS_NONE, 0, M32, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RB, RS_NONE, 0, 23, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RC, RS_NONE, 0, 0xFF, RS_SP, 0);
+    fpu_br(cg, RS_SP, 1, 0, ".L_fm_go", ".L_fm_z");
+    emit_label(cg, ".L_fm_z", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 0);
+    fpu_sw_ret(cg, 7);
+    emit_label(cg, ".L_fm_go", 0);
+    /* exp = ea + eb - 127 */
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 5, RS_SP, 1, 0, RS_SP, 5);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 5, RS_NONE, 0, 127, RS_SP, 5);
+    /* Reload a, b (fpu_br clobbers RA/RB) */
+    emit_alu(cg, ALU_AND, RS_SP, 1, 9, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 8, RS_NONE, 0, M32, RS_NONE, REG_RB);
+    /* ma = (a & FRACM) | IMP, split into 12-bit ah, al */
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, FRACM, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 0, IMP, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RA, RS_NONE, 0, 12, RS_SP, 4);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, 0xFFF, RS_SP, 3);
+    /* mb split */
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RB, RS_NONE, 0, FRACM, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RB, RS_NONE, 0, IMP, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RB, RS_NONE, 0, 12, RS_SP, 2);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RB, RS_NONE, 0, 0xFFF, RS_SP, 1);
+    /* p = ((ah*bh) << 1) + ((ah*bl + al*bh + ((al*bl)>>12)) >> 11) -> scaled to bit 23/24 */
+    emit_alu(cg, ALU_MUL, RS_SP, 1, 4, RS_SP, 1, 2, RS_SP, 0);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 0, RS_NONE, 0, 1, RS_SP, 0);
+    emit_alu(cg, ALU_MUL, RS_SP, 1, 4, RS_SP, 1, 1, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_MUL, RS_SP, 1, 3, RS_SP, 1, 2, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_ADD, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_MUL, RS_SP, 1, 3, RS_SP, 1, 1, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RB, RS_NONE, 0, 12, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_ADD, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RA, RS_NONE, 0, 11, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 0, RS_NONE, 1, REG_RA, RS_SP, 0);
+    /* Normalize if p >= 0x01000000 */
+    emit_alu(cg, ALU_LTU, RS_NONE, 0, (mcc_word_t)0x00FFFFFFU, RS_SP, 1, 0, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fm_sh1", ".L_fm_pack");
+    emit_label(cg, ".L_fm_sh1", 0);
+    emit_alu(cg, ALU_SHR, RS_SP, 1, 0, RS_NONE, 0, 1, RS_SP, 0);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 5, RS_NONE, 0, 1, RS_SP, 5);
+    emit_label(cg, ".L_fm_pack", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 0, RS_NONE, 0, FRACM, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 5, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_SP, 1, 6, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 7);
+
+    /* ---- __rt_fdiv(a, b) ---- */
+    /* 24-iteration restoring shift-subtract on 24-bit mantissas (exact on 32b & 64b).
+     * Frame (6 words): [SP+5]=sgn, [SP+4]=exp, [SP+3]=rem, [SP+2]=div, [SP+1]=quot, [SP+0]=cnt
+     * caller args at [SP+8]=a, [SP+7]=b */
+    emit_label(cg, "__rt_fdiv", 1);
+    emit_push(cg, RS_NONE, 1, REG_RP);
+    if (is_auto) fpu_emit_auto_probe(cg, "fdiv", FPU_OP_FDIV, 1, 0);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -6);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 8, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 7, RS_NONE, 0, M32, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_XOR, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RC, RS_NONE, 0, SBIT, RS_SP, 5);
+    /* exp_a -> [SP+4], exp_b -> [SP+0] */
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RA, RS_NONE, 0, 23, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RC, RS_NONE, 0, 0xFF, RS_SP, 4);
+    emit_alu(cg, ALU_SHR, RS_NONE, 1, REG_RB, RS_NONE, 0, 23, RS_NONE, REG_RC);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RC, RS_NONE, 0, 0xFF, RS_SP, 0);
+    /* Check zero dividend or divisor */
+    fpu_br(cg, RS_SP, 1, 4, ".L_fd_nz_a", ".L_fd_z");
+    emit_label(cg, ".L_fd_nz_a", 0);
+    fpu_br(cg, RS_SP, 1, 0, ".L_fd_go", ".L_fd_z");
+    emit_label(cg, ".L_fd_z", 0);
+    emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 0);
+    fpu_sw_ret(cg, 6);
+    emit_label(cg, ".L_fd_go", 0);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 4, RS_SP, 1, 0, RS_SP, 4);
+    emit_alu(cg, ALU_ADD, RS_SP, 1, 4, RS_NONE, 0, 127, RS_SP, 4);
+    /* Reload a, b (fpu_br clobbers RA/RB) */
+    emit_alu(cg, ALU_AND, RS_SP, 1, 8, RS_NONE, 0, M32, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 7, RS_NONE, 0, M32, RS_NONE, REG_RB);
+    /* rem = ma, div = mb */
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, FRACM, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 0, IMP, RS_SP, 3);
+    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RB, RS_NONE, 0, FRACM, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RB, RS_NONE, 0, IMP, RS_SP, 2);
+    /* If rem < div: rem <<= 1; exp-- */
+    emit_alu(cg, ALU_LTU, RS_SP, 1, 3, RS_SP, 1, 2, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fd_pre", ".L_fd_loop_init");
+    emit_label(cg, ".L_fd_pre", 0);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 3, RS_NONE, 0, 1, RS_SP, 3);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 4, RS_NONE, 0, 1, RS_SP, 4);
+    emit_label(cg, ".L_fd_loop_init", 0);
+    emit_move(cg, RS_SP, 1, RS_NONE, 0, 0);  /* quot = 0 */
+    emit_move(cg, RS_SP, 0, RS_NONE, 0, 24); /* 24 bits */
+    emit_label(cg, ".L_fd_loop", 0);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 1, RS_NONE, 0, 1, RS_SP, 1);
+    emit_alu(cg, ALU_LTU, RS_SP, 1, 3, RS_SP, 1, 2, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, ".L_fd_skip", ".L_fd_sub");
+    emit_label(cg, ".L_fd_sub", 0);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 3, RS_SP, 1, 2, RS_SP, 3);
+    emit_alu(cg, ALU_OR,  RS_SP, 1, 1, RS_NONE, 0, 1, RS_SP, 1);
+    emit_label(cg, ".L_fd_skip", 0);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 3, RS_NONE, 0, 1, RS_SP, 3);
+    emit_alu(cg, ALU_SUB, RS_SP, 1, 0, RS_NONE, 0, 1, RS_SP, 0);
+    fpu_br(cg, RS_SP, 1, 0, ".L_fd_loop", ".L_fd_pack");
+    emit_label(cg, ".L_fd_pack", 0);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 1, RS_NONE, 0, FRACM, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 4, RS_NONE, 0, 23, RS_NONE, REG_RB);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_SP, 1, 5, RS_NONE, REG_RA);
+    fpu_sw_ret(cg, 6);
+}
+
 static int cg_contains_str(const char *hay, const char *needle) {
     if (!hay || !needle) return 0;
     size_t hl = (size_t)strlen(hay);
@@ -1521,6 +2126,10 @@ void codegen_mayn(ir_prog_t *prog, int out_fd) {
         int need_div = (mcc_target.div_mode == DIV_SYSCALL);
         emit_space(&cg, 0x40);
         emit_mexe_runtime_trampolines(&cg, need_div);
+    }
+
+    if (prog->uses_float && mcc_target.fpu_mode != FPU_PORTAL) {
+        emit_rt_fpu_helpers(&cg, mcc_target.fpu_mode == FPU_AUTO);
     }
 
     /* Dead static function elimination */
@@ -1724,7 +2333,7 @@ void codegen_mayn(ir_prog_t *prog, int out_fd) {
         res_reqs[p + 4] = PORTAL_DIV; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
         n_res_reqs++;
     }
-    if (mcc_target.has_hw_fpu) {
+    if (mcc_target.has_hw_fpu || (mcc_target.fpu_mode == FPU_PORTAL && cg.used_fpu)) {
         int p = n_res_reqs * 7;
         res_reqs[p + 0] = 0x700; /* TILE_FPU */ res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
         res_reqs[p + 4] = 6; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
