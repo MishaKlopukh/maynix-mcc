@@ -596,14 +596,11 @@ static void emit_div_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int is_mod,
     }
 
     if (mcc_target.div_mode == DIV_PORTAL) {
-        /* Inline Portal 5 hardware divider (TILE_DIV = 0x600) */
-        mcc_word_t pcfg = ((mcc_word_t)1 << 31) | ((mcc_word_t)TILE_DIV << 16);
-        emit_move(cg, RS_NONE, MMIO_PORTAL_IDX, RS_NONE, 0, PORTAL_DIV);
-        emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, pcfg);
+        /* The executable manifest binds this portal before entry. */
+        cg->used_div = 1;
         emit_move(cg, RS_NONE, DIV_PORTAL_BASE + 0, s1_srs, s1_lit, s1_val);
         emit_move(cg, RS_NONE, DIV_PORTAL_BASE + 1, s2_srs, s2_lit, s2_val);
         emit_move(cg, d_rs, d_off, RS_NONE, 1, DIV_PORTAL_BASE + (is_mod ? 7 : 6));
-        emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
         return;
     }
 
@@ -655,9 +652,7 @@ static void emit_fpu_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int use_fp, int 
     cg->used_fpu = 1;
 
     if (mcc_target.fpu_mode == FPU_PORTAL) {
-        mcc_word_t pcfg = ((mcc_word_t)1 << 31) | ((mcc_word_t)TILE_FPU << 16);
-        emit_move(cg, RS_NONE, MMIO_PORTAL_IDX, RS_NONE, 0, PORTAL_FPU);
-        emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, pcfg);
+        /* The executable manifest binds this portal before entry. */
         emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_A, s1_srs, s1_lit, s1_val);
         if (has_s2) emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_B, s2_srs, s2_lit, s2_val);
         if (in->op == IR_FCMP_NE) {
@@ -670,7 +665,6 @@ static void emit_fpu_op(cg_t *cg, ir_func_t *fn, ir_inst_t *in, int use_fp, int 
         } else {
             emit_move(cg, d_rs, d_off, RS_NONE, 1, FPU_PORTAL_BASE + reg_off);
         }
-        emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
         tag_last_temp(cg, fn, in->dst, d_rs, d_off);
         return;
     }
@@ -1585,69 +1579,46 @@ static void fpu_br(cg_t *cg, int cond_srs, int cond_lit, mcc_word_t cond_val,
     emit_move(cg, RS_NONE, REG_IP, RS_NONE, 1, REG_SW);
 }
 
-/* Emit resource-aware System Control FPU discovery prefix inside __rt_f* (a=[SP+2], b=[SP+1]).
- * Scans Tile 0x380 ("MSYS") resource descriptors via Portal 6 so it never touches an unmapped
- * TILE_FPU (0x700) on FPU-less SoCs. On hit, maps Portal 6 -> 0x700, runs op, returns in RA.
- * On miss, unmaps Portal 6 and falls through to pure-integer IEEE-754 SW fallback. */
+/* Acquire an FPU through the kernel; fall back to software if none is free. */
 static void fpu_emit_auto_probe(cg_t *cg, const char *name, int op_reg, int has_b, int is_fle) {
-    char hw_lbl[64], sw_lbl[64], scan_lbl[64], loop_lbl[64], next_lbl[64], found_lbl[64];
-    mcc_word_t sys_cfg = ((mcc_word_t)1 << 31) | ((mcc_word_t)0x380 << 16);
-    mcc_word_t fpu_cfg = ((mcc_word_t)1 << 31) | ((mcc_word_t)TILE_FPU << 16);
-    mcc_fmt(hw_lbl,    64, ".L_%s_hw",    name);
-    mcc_fmt(sw_lbl,    64, ".L_%s_sw",    name);
-    mcc_fmt(scan_lbl,  64, ".L_%s_scan",  name);
-    mcc_fmt(loop_lbl,  64, ".L_%s_loop",  name);
-    mcc_fmt(next_lbl,  64, ".L_%s_next",  name);
-    mcc_fmt(found_lbl, 64, ".L_%s_found", name);
-
-    /* Save 2 scratch words: [SP+1]=count, [SP+0]=index; caller args shift to [SP+4]=a, [SP+3]=b */
+    char hw_lbl[64], sw_lbl[64];
+    mcc_word_t sys_vec = mcc_target.arch == ARCH_MAYN32 ? (mcc_word_t)0x100011 : (mcc_word_t)0x1000000000011;
+    mcc_fmt(hw_lbl, 64, ".L_%s_hw", name);
+    mcc_fmt(sw_lbl, 64, ".L_%s_sw", name);
+    /* [SP] holds the tile, [SP+1] the result; arguments are at +4/+3. */
     emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, -2);
-    emit_move(cg, RS_NONE, MMIO_PORTAL_IDX, RS_NONE, 0, PORTAL_FPU);
-    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, sys_cfg);
-    emit_alu(cg, ALU_EQ, RS_NONE, 1, FPU_PORTAL_BASE + 0,
-             RS_NONE, 0, (mcc_word_t)0x4D535953U, RS_NONE, REG_RC);
-    fpu_br(cg, RS_NONE, 1, REG_RC, scan_lbl, sw_lbl);
-
-    emit_label(cg, scan_lbl, 0);
-    emit_move(cg, RS_SP, 1, RS_NONE, 1, FPU_PORTAL_BASE + 3); /* SYS_RESOURCE_COUNT */
-    emit_move(cg, RS_SP, 0, RS_NONE, 0, 0);
-
-    emit_label(cg, loop_lbl, 0);
-    emit_alu(cg, ALU_LT, RS_SP, 1, 0, RS_SP, 1, 1, RS_NONE, REG_RC);
-    fpu_br(cg, RS_NONE, 1, REG_RC, next_lbl, sw_lbl);
-
-    emit_label(cg, next_lbl, 0);
-    /* base = 0x1000 + index * 8 */
-    emit_alu(cg, ALU_SHL, RS_SP, 1, 0, RS_NONE, 0, 3, RS_NONE, REG_RA);
-    emit_alu(cg, ALU_ADD, RS_NONE, 1, REG_RA, RS_NONE, 0, 0x1000, RS_NONE, REG_RA);
-    emit_alu(cg, ALU_OR,  RS_NONE, 1, REG_RA, RS_NONE, 0, sys_cfg, RS_NONE, REG_RA);
-    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 1, REG_RA);
-    emit_alu(cg, ALU_EQ, RS_NONE, 1, FPU_PORTAL_BASE + 0, RS_NONE, 0, 0x0008, RS_NONE, REG_RC);
-    emit_alu(cg, ALU_ADD, RS_SP, 1, 0, RS_NONE, 0, 1, RS_SP, 0);
-    fpu_br(cg, RS_NONE, 1, REG_RC, found_lbl, loop_lbl);
-
-    emit_label(cg, found_lbl, 0);
-    emit_alu(cg, ALU_EQ, RS_NONE, 1, FPU_PORTAL_BASE + 2, RS_NONE, 0, TILE_FPU, RS_NONE, REG_RC);
-    fpu_br(cg, RS_NONE, 1, REG_RC, hw_lbl, loop_lbl);
-
+    emit_push(cg, RS_NONE, 0, 34);
+    emit_push(cg, RS_NONE, 0, 8);
+    emit_push(cg, RS_NONE, 0, 0);
+    emit_push(cg, RS_NONE, 0, 0);
+    emit_move(cg, RS_NONE, REG_IP, RS_NONE, 1, sys_vec);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 4);
+    emit_move(cg, RS_SP, 0, RS_NONE, 1, REG_RA);
+    emit_alu(cg, ALU_LT, RS_NONE, 1, REG_RA, RS_NONE, 0, 0, RS_NONE, REG_RC);
+    fpu_br(cg, RS_NONE, 1, REG_RC, sw_lbl, hw_lbl);
     emit_label(cg, hw_lbl, 0);
-    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, fpu_cfg);
+    emit_move(cg, RS_NONE, MMIO_PORTAL_IDX, RS_NONE, 0, PORTAL_FPU);
+    emit_alu(cg, ALU_SHL, RS_SP, 1, 0, RS_NONE, 0, 16, RS_NONE, REG_RA);
+    emit_alu(cg, ALU_OR, RS_NONE, 1, REG_RA, RS_NONE, 0, (mcc_word_t)0x80000000U, RS_NONE, MMIO_PORTAL_CFG);
     emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_A, RS_SP, 1, 4);
     if (has_b) emit_move(cg, RS_NONE, FPU_PORTAL_BASE + FPU_OP_B, RS_SP, 1, 3);
     if (is_fle) {
         emit_move(cg, RS_NONE, REG_RA, RS_NONE, 1, FPU_PORTAL_BASE + FPU_OP_FLT);
         emit_move(cg, RS_NONE, REG_RB, RS_NONE, 1, FPU_PORTAL_BASE + FPU_OP_FEQ);
-        emit_alu(cg, ALU_OR, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_NONE, REG_RA);
-    } else {
-        emit_move(cg, RS_NONE, REG_RA, RS_NONE, 1, FPU_PORTAL_BASE + op_reg);
-    }
+        emit_alu(cg, ALU_OR, RS_NONE, 1, REG_RA, RS_NONE, 1, REG_RB, RS_SP, 1);
+    } else emit_move(cg, RS_SP, 1, RS_NONE, 1, FPU_PORTAL_BASE + op_reg);
     emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
+    emit_push(cg, RS_NONE, 0, 35);
+    emit_push(cg, RS_SP, 1, 1);
+    emit_push(cg, RS_NONE, 0, 0);
+    emit_push(cg, RS_NONE, 0, 0);
+    emit_move(cg, RS_NONE, REG_IP, RS_NONE, 1, sys_vec);
+    emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 4);
+    emit_move(cg, RS_NONE, REG_RA, RS_SP, 1, 1);
     emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 2);
     emit_pop(cg, RS_NONE, REG_RP);
     emit_ret(cg);
-
     emit_label(cg, sw_lbl, 0);
-    emit_move(cg, RS_NONE, MMIO_PORTAL_CFG, RS_NONE, 0, 0);
     emit_move(cg, RS_NONE, REG_SP, RS_SP, 0, 2);
 }
 
@@ -1756,7 +1727,7 @@ static void emit_rt_fpu_helpers(cg_t *cg, int is_auto) {
     emit_move(cg, RS_NONE, REG_RA, RS_NONE, 0, 0);
     fpu_sw_ret(cg, 3);
     emit_label(cg, ".L_itof_nz", 0);
-    emit_alu(cg, ALU_AND, RS_NONE, 1, REG_RA, RS_NONE, 0, SBIT, RS_SP, 2);
+    emit_alu(cg, ALU_AND, RS_SP, 1, 5, RS_NONE, 0, SBIT, RS_SP, 2);
     fpu_br(cg, RS_SP, 1, 2, ".L_itof_neg", ".L_itof_pos");
     emit_label(cg, ".L_itof_neg", 0);
     emit_alu(cg, ALU_AND, RS_SP, 1, 5, RS_NONE, 0, M32, RS_NONE, REG_RA);
@@ -2329,19 +2300,19 @@ void codegen_mayn(ir_prog_t *prog, int out_fd) {
     int n_res_reqs = 0;
     if (mcc_target.div_mode == DIV_PORTAL && cg.used_div) {
         int p = n_res_reqs * 7;
-        res_reqs[p + 0] = TILE_DIV; res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
+        res_reqs[p + 0] = 7; res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
         res_reqs[p + 4] = PORTAL_DIV; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
         n_res_reqs++;
     }
     if (mcc_target.has_hw_fpu || (mcc_target.fpu_mode == FPU_PORTAL && cg.used_fpu)) {
         int p = n_res_reqs * 7;
-        res_reqs[p + 0] = 0x700; /* TILE_FPU */ res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
+        res_reqs[p + 0] = 8; /* MAYN_RES_FPU */ res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
         res_reqs[p + 4] = 6; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
         n_res_reqs++;
     }
     if (mcc_target.has_dma) {
         int p = n_res_reqs * 7;
-        res_reqs[p + 0] = 0x500; /* TILE_DMA */ res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
+        res_reqs[p + 0] = 6; /* MAYN_RES_DMA */ res_reqs[p + 1] = 1; res_reqs[p + 2] = 1; res_reqs[p + 3] = 1;
         res_reqs[p + 4] = 4; res_reqs[p + 5] = 2; res_reqs[p + 6] = 0;
         n_res_reqs++;
     }

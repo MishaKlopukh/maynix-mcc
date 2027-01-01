@@ -64,6 +64,9 @@ test: $(TARGET)
 	$(EMU32) -c 0:$(TEST_DIR)/suite32.bin | tee $(TEST_DIR)/suite32.log
 	@grep -q "ALL PASS" $(TEST_DIR)/suite32.log
 
+test-selective: $(TARGET) $(MAYN_LD)
+	sh ../tests/selective_link.sh
+
 test-diag: $(TARGET)
 	@mkdir -p $(TEST_DIR)/diag
 	@set -e; \
@@ -254,4 +257,4 @@ dis: $(TARGET) $(BUILD_DIR)/dis_mo
 	./$(TARGET) $(ARCH) $(OPT) -c -o $(BUILD_DIR)/dis_sample.mo $(SRC)
 	./$(BUILD_DIR)/dis_mo $(BUILD_DIR)/dis_sample.mo
 
-.PHONY: all selfhost test test-maynix64 test-maynix dis clean
+.PHONY: all selfhost test test-selective test-maynix64 test-maynix dis clean

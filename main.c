@@ -18,6 +18,9 @@ static void usage(void) {
         "  -mdma               Enable DMA engine macros (__MAYN_DMA__)\n"
         "  -mfpu               Alias for -mfpu=portal (also defines __MAYN_FPU__)\n"
         "  -mfpu=auto|portal|soft|syscall  Float lowering mode (default: auto)\n"
+        "  -mxalus             Enable XALUS support\n"
+        "  -mrequire=<module>  Require specific hardware module\n"
+        "  --enable-xalus      Explicitly enable XALUS\n"
         "  -I<dir>             Add include search path\n"
         "  -D<name>[=val]      Define preprocessor macro\n"
         "  -Wall, -Wextra      Enable diagnostic warning sets\n"
@@ -44,6 +47,8 @@ int main(int argc, char **argv) {
     mcc_target.arch = ARCH_MAYN64;
 #endif
     mcc_target.mexe_mode = 1;
+    mcc_target.has_xalus = 0;
+    mcc_target.n_required_modules = 0;
 #else
     g_host_argc = argc;
     g_host_argv = argv;
@@ -123,6 +128,15 @@ int main(int argc, char **argv) {
             }
         } else if (mcc_diag_parse_flag(arg)) {
             /* handled by diagnostic config */
+        } else if (strcmp(arg, "-mxalus") == 0) {
+            mcc_target.has_xalus = 1;
+        } else if (strncmp(arg, "-mrequire=", 10) == 0) {
+            const char *module = arg + 10;
+            if (mcc_target.n_required_modules < 32) {
+                mcc_target.required_modules[mcc_target.n_required_modules++] = mcc_strdup(module);
+            }
+        } else if (strcmp(arg, "--enable-xalus") == 0) {
+            mcc_target.has_xalus = 1;
         } else if (arg[0] == '-') {
             usage();
         } else {
@@ -171,12 +185,21 @@ int main(int argc, char **argv) {
 #ifdef __MAYN__
     if (!mcc_target.compile_only) {
         const char *exe_out = out_path ? out_path : "a.out";
-        char *ld_av[5];
+        char *ld_av[23];
         ld_av[0] = "/bin/ld";
         ld_av[1] = "/tmp/.mcc_out.mo";
-        ld_av[2] = "-o";
-        ld_av[3] = (char *)exe_out;
-        ld_av[4] = (char *)0;
+        ld_av[2] = "--library"; ld_av[3] = "/usr/lib/string.mo";
+        ld_av[4] = "--library"; ld_av[5] = "/usr/lib/env.mo";
+        ld_av[6] = "--library"; ld_av[7] = "/usr/lib/stdio.mo";
+        ld_av[8] = "--library"; ld_av[9] = "/usr/lib/printf.mo";
+        ld_av[10] = "--library"; ld_av[11] = "/usr/lib/format.mo";
+        ld_av[12] = "--library"; ld_av[13] = "/usr/lib/file.mo";
+        ld_av[14] = "--library"; ld_av[15] = "/usr/lib/stdlib.mo";
+        ld_av[16] = "--library"; ld_av[17] = "/usr/lib/heap.mo";
+        ld_av[18] = "--library"; ld_av[19] = "/usr/lib/net.mo";
+        ld_av[20] = "-o";
+        ld_av[21] = (char *)exe_out;
+        ld_av[22] = (char *)0;
         int pid = spawn("/bin/ld", ld_av, SPAWN_FG);
         int rc = 1;
         if (pid > 0) {

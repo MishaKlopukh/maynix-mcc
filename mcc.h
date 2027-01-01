@@ -102,6 +102,9 @@ typedef struct {
     int opt_level;         /* 0 = -O0, 1 = -O1, 2 = -O2 */
     int mexe_mode;         /* 1 = emit _mexe_entry + syscall div trampolines */
     int compile_only;      /* 1 = -c relocatable object */
+    int has_xalus;         /* XALUS available */
+    char *required_modules[32];  /* Required hardware modules */
+    int n_required_modules;
 } mcc_target_t;
 
 extern mcc_target_t mcc_target;

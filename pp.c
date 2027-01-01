@@ -841,6 +841,7 @@ char *pp_preprocess_file(const char *path) {
     }
     if (mcc_target.has_dma)    pp_define("__MAYN_DMA__", "1");
     if (mcc_target.has_hw_fpu) pp_define("__MAYN_FPU__", "1");
+    if (mcc_target.has_xalus)  pp_define("__MAYN_XALUS__", "1");
     if (mcc_target.mexe_mode)  pp_define("__MAYN_MEX2__", "1");
 
 #ifdef __MAYN__
