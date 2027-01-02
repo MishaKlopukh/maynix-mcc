@@ -217,9 +217,9 @@ test-maynix: $(TARGET) selfhost
 	$(MAYN_LD) -64 --org 0x0F00 --entry _start -s $(MAYN_DIR)/maynix64.sym -o $(MAYN_DIR)/maynix64.bin $$OBJS64; \
 	$(MAYN_LD) -32 --org 0x0F00 --entry _start -s $(MAYN_DIR)/maynix32.sym -o $(MAYN_DIR)/maynix32.bin $$OBJS32; \
 	./$(TARGET) -m64 -O2 -c -I../include/libc -I../include/maynix -o $(MAYN_DIR)/obj64/stage2.mo ../boot/stage2.c; \
-	$(MAYN_LD) -64 --org 0xF800 --entry _start -o $(MAYN_DIR)/stage2_64.bin $(CRT0_64) $(MAYN_DIR)/obj64/stage2.mo; \
+	$(MAYN_LD) -64 --org 0xFA00 --entry _start -o $(MAYN_DIR)/stage2_64.bin $(CRT0_64) $(MAYN_DIR)/obj64/stage2.mo; \
 	./$(TARGET) -m32 -O2 -c -I../include/libc -I../include/maynix -o $(MAYN_DIR)/obj32/stage2.mo ../boot/stage2.c; \
-	$(MAYN_LD) -32 --org 0xF800 --entry _start -o $(MAYN_DIR)/stage2_32.bin $(CRT0_32) $(MAYN_DIR)/obj32/stage2.mo; \
+	$(MAYN_LD) -32 --org 0xFA00 --entry _start -o $(MAYN_DIR)/stage2_32.bin $(CRT0_32) $(MAYN_DIR)/obj32/stage2.mo; \
 	MK_BINS="-b mcc=$(BUILD_DIR)/mcc64.mexe -b ld=../build/game_ld64.mexe -b sh=../build/game_sh64.mexe"; \
 	for a in $(MAYN_ALL_APPS); do \
 		./$(TARGET) -m64 -O2 -c --mexe -I../include/libc -I../include/maynix -o $(MAYN_DIR)/apps64/$$a.mo ../apps/$$a.c; \
